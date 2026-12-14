@@ -83,25 +83,11 @@ It does not replace `uv.lock` or `package-lock.json`: it sits next to them. Your
 package manager still installs and pins the packages. `ai.lock` reads their
 resolved versions and adds what a package lockfile cannot see.
 
-```mermaid
-flowchart LR
-    A["Source code"] --> G["ai-lockfile generate"]
-    B["Package lockfiles: uv.lock, package-lock.json, ..."] --> G
-    C["AI files: .mcp.json, AGENTS.md, skills, prompts, AI config files"] --> G
-    G --> L["ai.lock, committed next to uv.lock"]
-```
+<p align="center"><img src="https://raw.githubusercontent.com/cr0hn/ai-lockfile/master/assets/diagram-where-it-sits.png" alt="Diagram: source code, package lockfiles and AI files feed ai-lockfile generate, which writes ai.lock, committed next to uv.lock" width="760"></p>
 
 The build loop:
 
-```mermaid
-flowchart TD
-    A["Commit"] --> V["ai-lockfile verify"]
-    V -->|"exit 0: matches"| OK["Build continues"]
-    V -->|"exit 1: prints what changed"| R["Review the change"]
-    R --> G["ai-lockfile generate"]
-    G --> C["Commit ai.lock with the change"]
-    C --> A
-```
+<p align="center"><img src="https://raw.githubusercontent.com/cr0hn/ai-lockfile/master/assets/diagram-build-loop.png" alt="Diagram: commit, then ai-lockfile verify; exit 0 continues the build, exit 1 leads to review, generate and commit ai.lock, then back to commit" width="760"></p>
 
 ## What it records, and what it does not
 
