@@ -10,3 +10,4 @@ video/out/
 
 # packaging build outputs
 /packaging/dist/
+.impeccable/
