@@ -2,7 +2,7 @@
 # Every rule carries examples; `cargo test` checks them. See docs/rules.md.
 # Import regexes are anchored on the quotes, so `ai` never matches `ai-thing` or `@ai-sdk/openai`;
 # each one accepts `from 'x'`, `import 'x'`, `require('x')`, `import('x')` and subpaths (`x/sub`).
-# npm names were checked against registry.npmjs.org on 2026-12-10 (see vault/investigacion/typescript-frameworks-y-sdks.md).
+# npm names were checked against registry.npmjs.org on 2026-12-10 (see vault/investigacion/typescript-frameworks-y-sdks-parte-1.md).
 
 # --- Frameworks ---
 
