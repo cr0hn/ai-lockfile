@@ -61,7 +61,10 @@ npm publish ai-lockfile --access public
 1. Set 0.1.1 in `Cargo.toml` (and `Cargo.lock`), check the pin in `pyproject.toml`
    and the `0.1.1` mentions in `README.md` and `llms.txt`; commit.
 2. `packaging/build-all.sh`, the checks above, then upload to PyPI and npm.
-3. Only after PyPI has 0.1.1 (the action and the hook install it from there), tag:
+3. Tag only after `uvx ai-lockfile@X.Y.Z --version` works (here X.Y.Z is 0.1.1):
+   the action and the hook install it from PyPI. Right after publishing, PyPI may
+   not serve the new version yet, and a demo run failed because `v0` had already
+   moved.
 
 ```sh
 git tag v0.1.1

@@ -9,7 +9,7 @@
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-4db5ff.svg)](#license)
 
-[Install](#install) · [First lock](#first-lock) · [Every build](#run-it-in-every-build) · [What it records](#what-it-records-and-what-it-does-not) · [How good is it](#how-good-is-it) · [Frameworks](#supported-frameworks-and-sdks) · [Privacy](#privacy-and-secrets) · [Support](#support)
+[Install](#install) · [First lock](#first-lock) · [Security checks](#security-checks) · [Every build](#run-it-in-every-build) · [Code Scanning](#github-code-scanning) · [Policy](#policy) · [How good is it](#how-good-is-it) · [Support](#support)
 </div>
 
 ---
@@ -69,6 +69,29 @@ It is a single Rust binary. It needs no account and no LLM, it never runs the co
 it scans, and it never stores secret values. It uses no network unless you ask for
 the [vulnerability check](#known-vulnerabilities-osv).
 
+## Security checks
+
+For teams that have to answer what an agent can do, and who changed it. All of it
+is static: your code is never run.
+
+- **[Tool capabilities](#tool-capabilities).** Each agent tool is labelled with what
+  it can do: `exec`, `eval`, `fs-read`, `fs-write`, `network`, `sql`, `env`. A tool
+  that starts running processes shows up in the diff.
+- **[Risk per change](#risk-levels).** Every change is `[high]`, `[medium]` or
+  `[low]`, with a count at the top.
+- **[A policy in the lockfile](#policy).** Allowed providers and models, denied
+  capabilities, allowed MCP servers, maximum risk. A violation fails the build.
+- **[GitHub Code Scanning](#github-code-scanning).** Findings appear as alerts on
+  the line of the pull request, and as a table in the job summary.
+- **[Known vulnerabilities](#known-vulnerabilities-osv).** Opt-in OSV check of the
+  locked SDKs and MCP server packages.
+
+See it working in the [live demo](https://github.com/cr0hn/ai-lockfile-demo): a
+[pull request](https://github.com/cr0hn/ai-lockfile-demo/pull/1) that gives a tool
+`exec`, swaps a pinned model for an alias and adds an unpinned MCP server, with its
+[Code Scanning alerts](https://github.com/cr0hn/ai-lockfile-demo/security/code-scanning?query=pr%3A1)
+and the [run with the job summary](https://github.com/cr0hn/ai-lockfile-demo/actions/runs/51438515596).
+
 ## The workflow
 
 The same as with any package lockfile, whatever the language:
@@ -101,7 +124,7 @@ It reads the repository and records:
 | `guardrail` | Guardrail used, with id and version when written in code | Bedrock `gr-support`, version `2` | Code |
 | `setting` | Parameters, endpoints, regions, API versions, beta headers | `temperature = 0`, `eu-west-1` | Literals in code, AI config files |
 | `env` | Names (never values) of provider environment variables | `ANTHROPIC_API_KEY` | `os.environ`, `process.env`, `.env.example`, Compose files, Dockerfiles, AI config files (names only) |
-| `tool` | Tools with their parameters, required or optional | `crear_ticket(titulo, descripcion, prioridad?)` | Tool decorators and calls |
+| `tool` | Tools with their parameters, required or optional, and their [capabilities](#tool-capabilities) | `crear_ticket(titulo, descripcion, prioridad?)` | Tool decorators and calls |
 | `mcp` | MCP servers, with the package and version they launch | `@modelcontextprotocol/server-github@2025.4.8` | `.mcp.json` and similar, AI config files, code |
 | `prompt` | Inline prompts (hash only) | system prompt in `src/agents.py` | Code |
 | `file` | Instruction files, prompt files, skills, AI config files (hash only) | `AGENTS.md`, `skills/triage/SKILL.md`, `litellm_config.yaml` | Repository files |
@@ -128,10 +151,63 @@ It does not record, and does not prove:
 - **Everything the code does.** Detection is by regular expressions over the source
   with comments removed. It can miss unusual code and does not follow values
   across files.
+- **That a tool is harmless.** Capabilities are read from the tool and the functions
+  it calls in the same file. No capability listed is not proof that there is none.
 
 Versions come from the project's own lockfiles. Without one, `ai.lock` records the
 declared range only, and an upgrade inside that range is not seen. Use
 `--require resolved-versions` to fail in that case.
+
+## Tool capabilities
+
+A tool's `capabilities` say what its code can do. The model decides when to call it,
+so this is the part a reviewer needs to see.
+
+| Capability | The tool |
+|---|---|
+| `exec` | starts processes (`subprocess`, `os.system`, `child_process`) |
+| `eval` | evaluates code (`eval`, `exec`, `compile`, `new Function`, `vm`) |
+| `fs-read` | reads or lists files |
+| `fs-write` | writes, moves or deletes files |
+| `network` | opens connections (`requests`, `httpx`, `fetch`, `axios`, sockets) |
+| `sql` | runs SQL through a database client |
+| `env` | reads environment variables, where secrets live |
+
+It follows helpers defined in the same file (three calls deep) and import aliases
+(`import subprocess as sp`, `from os import system`). In
+`tests/fixtures/capabilities-project`, `git_log` only calls a `_git` helper, and
+`note` hands its work to a `saveNote` function (real output, two of its tools):
+
+```python
+def _git(args: list) -> str:
+    return subprocess.check_output(["git", *args])
+
+@tool
+def git_log(limit: int) -> str:
+    """Shows the history."""
+    return _git(["log", f"-{limit}"])
+```
+
+```toml
+[[tool]]
+file = "tools.py"
+name = "git_log"
+rule = "python-tool-decorator"
+params = ["limit"]
+capabilities = ["exec"]
+sha256 = "f0e6a2f9ae2d3fcbd843e4ca48eccb93fd7ddf9ee51ce8b645bc9b47068d0241"
+
+[[tool]]
+file = "tools.ts"
+name = "note"
+rule = "ai-sdk-tool"
+params = ["text"]
+capabilities = ["env", "fs-write", "network"]
+sha256 = "b974ca0b7a31ec35a9062bf42b2d06c901cbaea0354cf1e9dd47f04262d7313d"
+```
+
+Helpers imported from another file are not followed. Details:
+[docs/format.md](docs/format.md#tool-capabilities).
 
 ## Install
 
@@ -176,7 +252,7 @@ A trimmed excerpt of the `ai.lock` it wrote (real output):
 
 ```toml
 version = 1
-rules = "670a8f6a4839c8e2391b1508c19a47576602b91a5bae6095a7e514558e97f772"
+rules = "da6a6e7ecb940203211e409911bcd793f450ed8d2a65aa363ae4ce60d572b4c1"
 
 [[component]]
 id = "anthropic-sdk-python"
@@ -228,9 +304,7 @@ $ ai-lockfile verify
 ./ai.lock does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.
 ```
 
-Each change carries a risk tag, `[high]`, `[medium]` or `[low]`
-([how it is decided](docs/format.md#risk-levels)). The tag is informative: the exit
-code does not depend on it unless the policy sets `max-risk`.
+Each change carries a [risk tag](#risk-levels).
 
 If the change is intended, run `ai-lockfile generate` and commit the new `ai.lock`
 with it. `ai-lockfile diff old.lock ai.lock` prints the difference between any two
@@ -281,16 +355,38 @@ later `generate` runs, and read by `verify` and `diff`.
 
 Run `ai-lockfile verify` anywhere you run your tests, like `uv lock --check` or
 `npm ci`. Exit 0 means the lock matches. Exit 1 means it changed and the
-differences are printed. Exit 2 is an error or a failed policy.
+differences are printed. Exit 2 is an error, a failed policy or, with `--online`, a
+known vulnerability.
 
-On GitHub Actions:
+### GitHub Actions
+
+The full workflow of the [demo](https://github.com/cr0hn/ai-lockfile-demo/blob/main/.github/workflows/ai-lockfile.yml):
 
 ```yaml
-steps:
-  - uses: actions/checkout@v7
-  - uses: cr0hn/ai-lockfile@v0
-    with:
-      args: --require resolved-versions
+name: ai-lockfile
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cr0hn/ai-lockfile@v0
+        with:
+          sarif: true
+          summary: true
+      - uses: github/codeql-action/upload-sarif@v4
+        if: always()
+        with:
+          sarif_file: ai-lockfile.sarif
 ```
 
 | Input | Default | What it is |
@@ -304,7 +400,10 @@ steps:
 | `summary` | `false` | `true` appends the markdown report to the job summary (`verify`, `diff`) |
 
 The step fails with the exit code of the command. `@v0` follows the latest 0.x
-release; use `@v0.1.2` to stay on one version.
+release; use `@v0.1.2` to stay on one version. Do not pass `--format` or `-o` in
+`args` together with `sarif` or `summary`.
+
+### pre-commit and other CI
 
 With [pre-commit](https://pre-commit.com/):
 
@@ -323,66 +422,146 @@ In any other CI, run it from PyPI or npm with the version pinned:
 - run: uvx ai-lockfile@0.1.2 verify --require resolved-versions
 ```
 
-Policies, with `--require` on `verify` and `audit` (exit 2 when they fail):
+Pin the version and upgrade it on purpose. A release with new detection rules makes
+`verify` report "Detection rules changed" until you regenerate and commit `ai.lock`.
 
-| Policy | Fails when |
+`--require` on `verify` and `audit` fails the build (exit 2) without writing a
+policy:
+
+| `--require` | Fails when |
 |---|---|
 | `pinned-models` | a model is an alias or chosen at runtime |
 | `pinned-mcp` | an MCP server is launched from a package without a fixed version |
 | `resolved-versions` | a framework or SDK has no exact version in any lockfile |
 | `guardrails` | no guardrail is detected |
 
-### Reports for pull requests
+## Risk levels
+
+`verify` and `diff` start with a count per level and tag every change:
+
+| Level | Examples |
+|---|---|
+| `high` | guardrail removed or downgraded; tool gains `exec`, `eval` or `fs-write`; model goes from pinned to alias or runtime; new provider; new remote or unpinned MCP server |
+| `medium` | new or changed model, tool, MCP server, prompt, instruction file or guardrail |
+| `low` | settings, env names, SDK versions, removed model, added guardrail |
+
+The level does not change the exit code unless the policy sets `max-risk`. Full
+table: [docs/format.md](docs/format.md#risk-levels).
+
+## Policy
+
+Write the rules by hand in a `[policy]` table inside `ai.lock`, so they are
+versioned with what they govern. `generate` keeps the table and its comments, and
+`ai-lockfile generate --init-policy` adds a commented example. For the project in
+[First lock](#first-lock):
+
+```toml
+[policy]
+require = ["guardrails"]
+allowed-providers = ["anthropic", "openai", "bedrock", "deepseek"]
+denied-models = ["*-preview*"]
+denied-capabilities = ["exec", "eval"]
+allowed-mcp = ["github", "fetch", "tickets"]
+max-risk = "medium"
+```
+
+| Key | A violation is |
+|---|---|
+| `require` | a failed `--require` check |
+| `allowed-providers` | a provider not in the list |
+| `allowed-models` | a model id matching none of the globs |
+| `denied-models` | a model id matching one of the globs |
+| `denied-capabilities` | a tool with one of these capabilities |
+| `allowed-mcp` | an MCP server name matching none of the globs |
+| `max-risk` | a change above this level (`verify` only) |
+| `osv` | `off` (default), `warn` or `fail`: see [OSV](#known-vulnerabilities-osv) |
+
+Now the same project changes: `crear_ticket` starts a process with `subprocess`,
+and the agent model goes from `openai:gpt-4o-2024-08-06` to the alias
+`openai:gpt-4o`. `verify` exits with 2 (real output):
+
+```console
+$ ai-lockfile verify
+3 changes: 2 high, 0 medium, 1 low
+[high] + model openai gpt-4o openai  files=src/agents.py status=alias
+[low] - model openai gpt-4o-2024-08-06 openai  files=src/agents.py status=pinned version=2024-08-06
+[high] ~ tool src/agents.py crear_ticket
+    capabilities: + exec
+
+./ai.lock does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.
+policy failed: ./ai.lock:11: denied-capabilities: tool crear_ticket has `exec` [src/agents.py:25]
+policy failed: ./ai.lock:13: max-risk: high risk change above medium: model openai gpt-4o openai
+policy failed: ./ai.lock:13: max-risk: high risk change above medium: tool src/agents.py crear_ticket
+```
+
+Regenerating does not silence `denied-capabilities`: the policy is checked against
+the code as it is now.
+
+**Weakening the policy passes `verify`**, which only sees the committed file.
+`diff` between the base and head lockfiles reports it as `high`. Here someone
+dropped `exec` from the denied list:
+
+```console
+$ ai-lockfile diff base.lock ai.lock
+1 change: 1 high, 0 medium, 0 low
+[high] ~ policy denied-capabilities
+    ["exec","eval"] -> ["eval"]
+```
+
+`diff` exits with 0 even with changes, so also put `ai.lock` under `CODEOWNERS`.
+All keys and rules: [docs/format.md](docs/format.md#policy).
+
+## GitHub Code Scanning
+
+With the [workflow above](#github-actions), changes and policy violations become
+alerts with a severity, on the file and line. These screenshots are from the
+[demo pull request](https://github.com/cr0hn/ai-lockfile-demo/pull/1)
+([alerts](https://github.com/cr0hn/ai-lockfile-demo/security/code-scanning?query=pr%3A1)).
+
+<p align="center"><img src="https://raw.githubusercontent.com/cr0hn/ai-lockfile/master/assets/screenshots/code-scanning-list.png" alt="GitHub Code Scanning with 9 open ai-lockfile alerts, High and Low: denied tool capability, unpinned MCP server, tool gained exec, model not pinned" width="760"></p>
+
+Each alert says what was found, why it matters and what to do:
+
+<p align="center"><img src="https://raw.githubusercontent.com/cr0hn/ai-lockfile/master/assets/screenshots/alert-detail.png" alt="Alert Tool capability denied, High, on agent/main.py line 32, where a tool calls subprocess.run" width="760"></p>
+
+The job summary of [the same run](https://github.com/cr0hn/ai-lockfile-demo/actions/runs/51438515596)
+shows the reviewer the whole change:
+
+<p align="center"><img src="https://raw.githubusercontent.com/cr0hn/ai-lockfile/master/assets/screenshots/job-summary.png" alt="Job summary: 5 changes, 3 high and 2 low, a table of changes with file and line, and the list of policy violations" width="760"></p>
+
+Code Scanning is available on public repositories; private ones need GitHub's paid
+code security product.
+
+### Reports outside the Action
 
 `verify` and `diff` take `--format markdown` (for a pull request comment or
-`$GITHUB_STEP_SUMMARY`) and `--format sarif` (SARIF 2.1.0, for GitHub Code Scanning).
-`-o FILE` writes the report to a file. The exit code does not change with either.
-For the change shown in [First lock](#first-lock), `ai-lockfile verify --format markdown`
-prints (real output):
+`$GITHUB_STEP_SUMMARY`) and `--format sarif` (SARIF 2.1.0). `-o FILE` writes the
+report to a file. The exit code does not change. For the
+[policy example](#policy), `ai-lockfile verify --format markdown -o report.md`
+writes (real output):
 
 ```markdown
 ## ai-lockfile
 
-**5 changes**: 0 high, 3 medium, 2 low
+**3 changes**: 2 high, 0 medium, 1 low
 
 | Risk | Change | File |
 |---|---|---|
-| medium | `+ model anthropic claude-3-5-haiku-20241022` `files=src/agents.py status=pinned version=20241022` | `src/agents.py:11` |
-| medium | `~ guardrail bedrock-guardrails gr-support` `version: "2" -> "3"` | `src/agents.py:35` |
-| medium | `~ tool src/agents.py crear_ticket` `'prioridad' changed from optional to required` | `src/agents.py:22` |
-| low | `~ component pypi anthropic-sdk-python` `resolved: -anthropic==0.42.0 +anthropic==0.43.0` | `src/agents.py` |
-| low | `- model anthropic claude-3-5-haiku-latest` `files=src/agents.py status=alias` | `ai.lock` |
+| high | `+ model openai gpt-4o openai` `files=src/agents.py status=alias` | `src/agents.py:19` |
+| high | `~ tool src/agents.py crear_ticket` `capabilities: + exec` | `src/agents.py:25` |
+| low | `- model openai gpt-4o-2024-08-06 openai` `files=src/agents.py status=pinned version=2024-08-06` | `ai.lock` |
+
+### Policy violations
+
+- `./ai.lock:11: denied-capabilities: tool crear_ticket has 'exec' [src/agents.py:25]`
+- `./ai.lock:13: max-risk: high risk change above medium: model openai gpt-4o openai`
+- `./ai.lock:13: max-risk: high risk change above medium: tool src/agents.py crear_ticket`
 ```
 
-Policy violations and vulnerabilities get their own sections. In SARIF each one is a
-result (`ai-lockfile/tool-capability-exec`, `ai-lockfile/policy-denied-model`...; see
-[docs/format.md](docs/format.md#reports)). One result from the same run:
+SARIF rule ids look like `ai-lockfile/tool-capability-exec` and
+`ai-lockfile/policy-denied-capability`; see [docs/format.md](docs/format.md#reports).
 
-```json
-{"level": "warning", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/agents.py"}, "region": {"startLine": 22}}}], "message": {"text": "~ tool src/agents.py crear_ticket: `prioridad` changed from optional to required"}, "ruleId": "ai-lockfile/tool-changed"}
-```
-
-To show them in GitHub (the inputs need a release that has these formats):
-
-```yaml
-permissions:
-  contents: read
-  security-events: write
-steps:
-  - uses: actions/checkout@v7
-  - uses: cr0hn/ai-lockfile@v0
-    with:
-      sarif: true
-      summary: true
-  - uses: github/codeql-action/upload-sarif@v3
-    if: always()
-    with:
-      sarif_file: ai-lockfile.sarif
-```
-
-Do not pass `--format` or `-o` in `args` together with `sarif` or `summary`.
-
-### Known vulnerabilities (OSV)
+## Known vulnerabilities (OSV)
 
 `ai-lockfile verify --online` and `audit --online` ask [OSV](https://osv.dev) about
 the locked frameworks and SDKs and the MCP servers launched from a pinned npm or
@@ -403,9 +582,9 @@ Known vulnerabilities (OSV): 8 in 6 package versions checked
 ...
 ```
 
-**What is sent:** ecosystem (PyPI or npm), package name and version, and then the
+**What is sent**, for public packages only: ecosystem (PyPI or npm), package name and version, and then the
 advisory ids OSV answered with, to fetch their details. Never paths, code, environment
-variable names, URLs, or packages that are not from a public registry. A package is
+variable names or values, URLs, or packages that are not from a public registry. A package is
 sent only when its lockfile says so (`uv.lock`, `poetry.lock`, `Pipfile.lock`,
 `package-lock.json`, Yarn 1 `yarn.lock`). `pnpm-lock.yaml`, `bun.lock`, Yarn Berry,
 `pdm.lock` and `requirements.txt` do not prove the registry, so their packages are
@@ -425,49 +604,29 @@ manager elsewhere. It is listed as "Not checked", with the reason, when:
 
 A registry set only in your user configuration or shell environment cannot be seen.
 
-### Policy
-
-To keep the rules with the project, write a `[policy]` table by hand in `ai.lock`
-(`ai-lockfile generate --init-policy` adds a commented example):
-
-```toml
-[policy]
-require = ["pinned-mcp", "guardrails"]
-allowed-providers = ["openai", "anthropic"]
-denied-capabilities = ["exec", "eval"]
-max-risk = "medium"
-```
-
-`verify` and `audit` check it against the current project and exit with 2 on any
-violation. `generate` keeps it. `verify` does not notice an edit to it; `ai-lockfile diff
-BASE_LOCK HEAD_LOCK` reports it as a `high` change, so run that on pull requests and put
-`ai.lock` under `CODEOWNERS`. All keys are in [docs/format.md](docs/format.md#policy).
-
-Pin the `ai-lockfile` version in the build and upgrade it on purpose. A release with
-new detection rules makes `verify` report "Detection rules changed" until you
-regenerate and commit `ai.lock`.
-
 ## How good is it
 
-Measured on a battery of 117 real open-source agent projects, Python and
-TypeScript (the same corpus used to evaluate canarylint). These numbers were taken
-before the project was renamed to ai-lockfile and before it read AI config files,
-and have not been measured again on the current version (0.1.0):
+Regression run with version 0.1.1 on 117 real open-source agent projects, Python
+and TypeScript (the same corpus used to evaluate canarylint):
 
 | Check | Result |
 |---|---|
-| `generate`, `verify`, `audit` and `export` exit with 0 | 117 of 117 |
+| Exit with 0 | 117 of 117 |
 | Two `generate` runs give byte-identical files | 117 of 117 |
-| Median run time | 0.47 s |
-| Slowest project | 11.2 s |
-| Token patterns found in any `ai.lock` (grep) | None |
+| Median run time | 0.45 s |
+| Slowest project | 12.6 s |
+| Secrets found in any `ai.lock` | None |
+| Sampled `exec` and `eval` capabilities that were correct | 15 of 15 |
 
 Quality was judged by sampling: reading locks against the code of a subset of the
 projects. There is no labelled ground truth, so there is no precision or recall
-number, and a quiet lock does not mean nothing was missed.
+number, and a quiet lock does not mean nothing was missed. The capability sample
+checks that what was reported is true, not that nothing was left out.
 
 Known misses:
 
+- Capabilities behind a helper imported from another file, or behind indirections
+  such as `getattr(os, "system")`.
 - Tools or models whose names are only known at runtime.
 - Subclasses of project-specific base classes.
 - `FunctionTool(fn)` with `fn` defined in another file: the tool is recorded with

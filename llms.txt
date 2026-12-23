@@ -4,8 +4,8 @@
 
 ## Commands
 
-- `ai-lockfile generate [--root DIR] [-l FILE] [--include-tests|--exclude-tests]`: scan and write `ai.lock`. Test code (directories such as `test`/`tests`/`__tests__`/`fixtures`/`e2e`/`spec`, files such as `test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`, `*.spec.*`; full list in docs/format.md) is skipped unless `--include-tests`; the choice is recorded in `ai.lock` (`include-tests = true`), kept by later `generate` runs unless `--exclude-tests`, and `verify` and `diff` read it from the lock.
-- `ai-lockfile verify [--require POLICIES] [--format text|json|markdown|sarif] [-o FILE] [--online]`: exit 0 match, 1 differences (printed), 2 error, failed policy, or vulnerability found with `--online`. Never writes the lock.
+- `ai-lockfile generate [--root DIR] [-l FILE] [--include-tests|--exclude-tests]`: scan and write `ai.lock`. `--init-policy` adds a commented example `[policy]` table. Test code (directories such as `test`/`tests`/`__tests__`/`fixtures`/`e2e`/`spec`, files such as `test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`, `*.spec.*`; full list in docs/format.md) is skipped unless `--include-tests`; the choice is recorded in `ai.lock` (`include-tests = true`), kept by later `generate` runs unless `--exclude-tests`, and `verify` and `diff` read it from the lock.
+- `ai-lockfile verify [--require POLICIES] [--format text|json|markdown|sarif] [-o FILE] [--online]`: exit 0 match, 1 differences (printed, each tagged with a risk level), 2 error, failed policy, or vulnerability found with `--online`. Never writes the lock.
 - `ai-lockfile diff [--format text|json|markdown|sarif] [-o FILE]` (lock vs project) or `ai-lockfile diff OLD NEW` (two lockfiles, does not scan the project). Exit 0 even when there are differences.
 - `ai-lockfile audit [--require POLICIES] [--format text|json] [--online]`: pinned vs alias vs dynamic models, unpinned MCP servers, components without locked versions, guardrails.
 - `ai-lockfile export [-o FILE]`: CycloneDX 1.6 JSON.
@@ -13,7 +13,12 @@
 - All commands except `rules` take `--root DIR` (default `.`) and `-l FILE` (default `ai.lock` in the root).
 - Install: `uvx ai-lockfile` or `pipx install ai-lockfile` (PyPI, prebuilt binaries for macOS, Linux and Windows), or with Rust: `cargo install --locked --git https://github.com/cr0hn/ai-lockfile ai-lockfile`. Also on npm: `npx ai-lockfile`.
 - In a build: GitHub Action `uses: cr0hn/ai-lockfile@v0` (inputs `command`, `args`, `version`, `root`, `lockfile`, `sarif`, `summary`), or the pre-commit hook `ai-lockfile-verify` from `https://github.com/cr0hn/ai-lockfile` (`rev: v0.1.2`).
-- Policies: `pinned-models`, `pinned-mcp`, `resolved-versions`, `guardrails`.
+- `--require` checks: `pinned-models`, `pinned-mcp`, `resolved-versions`, `guardrails`.
+- `[policy]` table, hand-written in `ai.lock` and kept by `generate`; checked by `verify` and `audit` (exit 2). Keys, all optional: `require`, `allowed-providers`, `allowed-models`, `denied-models`, `denied-capabilities`, `allowed-mcp`, `max-risk` (`low`|`medium`|`high`, `verify` only), `osv` (`off`|`warn`|`fail`). Editing it passes `verify`; `diff BASE_LOCK HEAD_LOCK` reports it as a high risk change.
+- Tool capabilities (`capabilities` in `[[tool]]`): `exec`, `eval`, `fs-read`, `fs-write`, `network`, `sql`, `env`. Follows same-file helpers and import aliases, not other files; an absent capability proves nothing.
+- Risk: each change is `high`, `medium` or `low` (high: e.g. tool gains exec/eval/fs-write, guardrail removed, pinned model to alias).
+- Reports: `--format markdown` (pull request, `$GITHUB_STEP_SUMMARY`) and `--format sarif` (GitHub Code Scanning), with `-o FILE`.
+- GitHub Code Scanning: job permission `security-events: write`; `uses: cr0hn/ai-lockfile@v0` with `sarif: true` and `summary: true`, then `uses: github/codeql-action/upload-sarif@v4` with `if: always()` and `sarif_file: ai-lockfile.sarif`.
 - Known vulnerabilities: `--online` or `[policy] osv = "warn"|"fail"` queries api.osv.dev, sending only ecosystem, name and version of public-registry packages (then advisory ids). Network errors exit 2. No network otherwise.
 
 ## Purpose
@@ -36,6 +41,7 @@
 ## Docs
 
 - [README](README.md)
+- [Live demo](https://github.com/cr0hn/ai-lockfile-demo) and its [pull request](https://github.com/cr0hn/ai-lockfile-demo/pull/1)
 - [Lock format](docs/format.md)
 - [Rules and how to add them](docs/rules.md)
 - [AI config files read](docs/format.md#ai-config-files)
