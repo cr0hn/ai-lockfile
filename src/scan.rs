@@ -1,7 +1,7 @@
 //! Walks a project, applies the rules and builds the [`Lock`]. Reads files only; never
 //! runs code, never reads `.env` files with values, never touches the network.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -634,6 +634,7 @@ fn source(
     if ai {
         settings(acc, rules, rel, &lexed, lang);
     }
+    let mut helpers = None;
     for t in rules.tools.iter().filter(|t| t.language.applies_to(lang)) {
         for c in t.pattern.captures_iter(code) {
             let whole = c.get(0).expect("group 0");
@@ -650,6 +651,9 @@ fn source(
                 ts_tool(&lexed, whole.start(), whole.end(), named)
             };
             if let Some((name, params, sha256, bodies)) = tool {
+                let bodies = helpers
+                    .get_or_insert_with(|| Helpers::new(&lexed, lang))
+                    .reachable(bodies);
                 acc.tools.push(Tool {
                     capabilities: capabilities(rules, &lexed, &bodies, lang),
                     file: rel.to_owned(),
@@ -724,11 +728,18 @@ fn capabilities(rules: &RuleSet, lexed: &Lexed, bodies: &[Range], lang: Language
         .capabilities
         .iter()
         .filter(|c| {
-            let patterns = if lang == Language::Python {
-                &c.python
+            let (patterns, requires) = if lang == Language::Python {
+                (&c.python, &c.requires_python)
             } else {
-                &c.typescript
+                (&c.typescript, &c.requires_typescript)
             };
+            if let Some(re) = requires
+                && !re
+                    .find_iter(&lexed.code)
+                    .any(|m| !in_literal(lexed, m.start()))
+            {
+                return false;
+            }
             bodies.iter().any(|&(a, b)| {
                 patterns.iter().any(|re| {
                     re.find_iter(&lexed.code[a..b]).any(|m| {
@@ -747,6 +758,179 @@ fn capabilities(rules: &RuleSet, lexed: &Lexed, bodies: &[Range], lang: Language
     out.sort();
     out.dedup();
     out
+}
+
+/// How many calls deep a tool body is followed into functions of its own file.
+const HELPER_DEPTH: usize = 3;
+
+static CALL: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"([A-Za-z_$][\w$]*)\s*(?:<[^<>()]*>)?\(").expect("valid regex"));
+static PY_ANY_DEF: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^([ \t]*)(?:(?:async\s+)?def\s+([A-Za-z_]\w*)\s*(\()|class\s)")
+        .expect("valid regex")
+});
+static TS_DECLARED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:function\s*\*?|const|let|var)\s+([A-Za-z_$][\w$]*)").expect("valid regex")
+});
+/// A class method (`async name(`) or a property holding an arrow (`name = async (`).
+static TS_METHOD: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)^[ \t]*(?:(?:private|public|protected|static|async|override|readonly)\s+)*#?([A-Za-z_$][\w$]*)\s*(?:(?P<open>(?:<[^()]*>)?\()|(?P<value>=)\s*(?:async\s*)?(?:\(|[A-Za-z_$][\w$]*\s*=>))",
+    )
+    .expect("valid regex")
+});
+
+/// A function or method of the file: the offset of its `class` line (Python) and its body.
+type Def = (Option<usize>, Range);
+
+/// The functions and methods of one file, to follow the calls of a tool body. Textual: a
+/// name defined twice where one is meant is not followed, and neither are imports.
+struct Helpers<'a> {
+    lexed: &'a Lexed,
+    lang: Language,
+    /// Python: every `def`. TypeScript: class methods.
+    defs: HashMap<&'a str, Vec<Def>>,
+    /// Python: offsets of the `def` names and their class, to know where a call sits.
+    scopes: Vec<(usize, Option<usize>)>,
+    /// TypeScript: names declared as functions or variables.
+    declared: HashSet<&'a str>,
+    /// Their bodies, resolved on first call (each lookup compiles a regex).
+    functions: HashMap<&'a str, Option<Range>>,
+}
+
+impl<'a> Helpers<'a> {
+    fn new(lexed: &'a Lexed, lang: Language) -> Self {
+        let mut out = Self {
+            lexed,
+            lang,
+            defs: HashMap::new(),
+            scopes: Vec::new(),
+            declared: HashSet::new(),
+            functions: HashMap::new(),
+        };
+        let code = lexed.code.as_str();
+        if lang == Language::Python {
+            // Open classes: (indent, offset).
+            let mut classes: Vec<(usize, usize)> = Vec::new();
+            for c in PY_ANY_DEF.captures_iter(code) {
+                let whole = c.get(0).expect("group 0");
+                if in_literal(lexed, whole.end() - 1) {
+                    continue;
+                }
+                let indent = c[1].len();
+                classes.retain(|&(i, _)| i < indent);
+                let Some(name) = c.get(2) else {
+                    classes.push((indent, whole.start()));
+                    continue;
+                };
+                let class = classes.last().map(|&(_, at)| at);
+                out.scopes.push((name.start(), class));
+                if let Some(body) = py_body(lexed, c.get(3).expect("paren").start()) {
+                    out.defs
+                        .entry(name.as_str())
+                        .or_default()
+                        .push((class, body));
+                }
+            }
+        } else {
+            for c in TS_DECLARED.captures_iter(code) {
+                out.declared.insert(c.get(1).expect("name").as_str());
+            }
+            for c in TS_METHOD.captures_iter(code) {
+                let name = c.get(1).expect("name");
+                if in_literal(lexed, name.start()) {
+                    continue;
+                }
+                let body = if let Some(open) = c.name("open") {
+                    // `name(x);` at the start of a line is a call, not a method.
+                    closing(lexed, open.end() - 1)
+                        .filter(|&end| code[end + 1..].trim_start().starts_with(['{', ':']))
+                        .and_then(|_| ts_block(lexed, open.end() - 1))
+                } else {
+                    let from = c.name("value").expect("value").start();
+                    Some((from, ts_expression_end(lexed, from)))
+                };
+                if let Some(body) = body {
+                    out.defs
+                        .entry(name.as_str())
+                        .or_default()
+                        .push((None, body));
+                }
+            }
+        }
+        out
+    }
+
+    /// Body of the function a call means: `own` for `self.name(` / `this.name(`.
+    fn resolve(&mut self, name: &str, own: bool, at: usize) -> Option<Range> {
+        if self.lang != Language::Python && !own {
+            let lexed = self.lexed;
+            let name = *self.declared.get(name)?;
+            return *self
+                .functions
+                .entry(name)
+                .or_insert_with(|| ts_function_body(lexed, name));
+        }
+        let all = self.defs.get(name)?;
+        // A bare call means a function outside any class; `self.` one of the caller's class,
+        // or else an inherited one that is the only method of that name.
+        let class = if own && self.lang == Language::Python {
+            let i = self.scopes.partition_point(|&(pos, _)| pos < at);
+            self.scopes[..i].last().and_then(|s| s.1)
+        } else {
+            None
+        };
+        let mut found: Vec<&Def> = all.iter().filter(|d| d.0 == class).collect();
+        if found.is_empty() && own {
+            found = all.iter().filter(|d| d.0.is_some()).collect();
+        }
+        match found[..] {
+            [d] => Some(d.1),
+            _ => None,
+        }
+    }
+
+    /// `bodies` plus the bodies of what they call, [`HELPER_DEPTH`] calls deep.
+    fn reachable(&mut self, mut bodies: Vec<Range>) -> Vec<Range> {
+        let lexed = self.lexed;
+        let mut from = 0;
+        for _ in 0..HELPER_DEPTH {
+            let to = bodies.len();
+            for i in from..to {
+                let (a, b) = bodies[i];
+                for c in CALL.captures_iter(&lexed.code[a..b]) {
+                    let name = c.get(1).expect("name");
+                    let at = a + name.start();
+                    if in_literal(lexed, at) {
+                        continue;
+                    }
+                    let before = lexed.code[..at].trim_end_matches('#').trim_end();
+                    let own = match before.strip_suffix('.') {
+                        Some(receiver) => {
+                            let receiver = receiver.trim_end();
+                            let word = &receiver[rfind_end(receiver, |c| {
+                                !(c.is_alphanumeric() || matches!(c, '_' | '$' | '.'))
+                            })..];
+                            // `x.name(` is someone else's method.
+                            if !matches!(word, "self" | "cls" | "this") {
+                                continue;
+                            }
+                            true
+                        }
+                        None if before.ends_with("def") || before.ends_with("function") => continue,
+                        None => false,
+                    };
+                    if let Some(body) = self.resolve(name.as_str(), own, at)
+                        && !bodies.contains(&body)
+                    {
+                        bodies.push(body);
+                    }
+                }
+            }
+            from = to;
+        }
+        bodies
+    }
 }
 
 /// Body of the Python `def` whose parameter list opens at `open`: the rest of its line and
@@ -826,6 +1010,26 @@ fn ts_expression_end(lexed: &Lexed, from: usize) -> usize {
     i
 }
 
+/// The `{ ... }` body of the function whose parameter list opens at `open`.
+fn ts_block(lexed: &Lexed, open: usize) -> Option<Range> {
+    let code = &lexed.code;
+    let close = closing(lexed, open)?;
+    // The `{` of the body, not one inside a generic return type (`Promise<{ ok }>`).
+    let mut angles = 0i32;
+    let (at, _) = code[close..].char_indices().find(|&(_, ch)| {
+        angles += i32::from(ch == '<') - i32::from(ch == '>');
+        ch == '{' && angles <= 0
+    })?;
+    let mut brace = close + at;
+    // `): { a: string } {`: the first braces are the return type.
+    let end = closing(lexed, brace)?;
+    let next = end + 1 + (code[end + 1..].len() - code[end + 1..].trim_start().len());
+    if code[next..].starts_with('{') {
+        brace = next;
+    }
+    Some((brace, closing(lexed, brace)? + 1))
+}
+
 /// Body of the function called `name` declared once in this file (`function name(`, or a
 /// variable holding an arrow or function expression).
 fn ts_function_body(lexed: &Lexed, name: &str) -> Option<Range> {
@@ -844,21 +1048,7 @@ fn ts_function_body(lexed: &Lexed, name: &str) -> Option<Range> {
         return None;
     }
     if let Some(open) = c.name("open") {
-        let close = closing(lexed, open.start())?;
-        // The `{` of the body, not one inside a generic return type (`Promise<{ ok }>`).
-        let mut angles = 0i32;
-        let (at, _) = code[close..].char_indices().find(|&(_, ch)| {
-            angles += i32::from(ch == '<') - i32::from(ch == '>');
-            ch == '{' && angles <= 0
-        })?;
-        let mut brace = close + at;
-        // `): { a: string } {`: the first braces are the return type.
-        let end = closing(lexed, brace)?;
-        let next = end + 1 + (code[end + 1..].len() - code[end + 1..].trim_start().len());
-        if code[next..].starts_with('{') {
-            brace = next;
-        }
-        return Some((brace, closing(lexed, brace)? + 1));
+        return ts_block(lexed, open.start());
     }
     let from = c.name("value")?.start();
     let end = ts_expression_end(lexed, from);
@@ -3421,6 +3611,111 @@ mod tests {
             ts("const t = tool({ description: 'run execSync(x)' });"),
             Vec::<String>::new()
         );
+    }
+
+    #[test]
+    fn python_helpers_of_the_same_file_are_followed() {
+        let py = |src: &str| caps(src, Language::Python);
+        let tool = "@tool\ndef t(a):\n    h1(a)\n\n";
+        // Direct, and three calls deep.
+        assert_eq!(
+            py(&format!("{tool}def h1(a):\n    os.system(a)\n")),
+            ["exec"]
+        );
+        let chain =
+            "def h1(a):\n    h2(a)\ndef h2(a):\n    h3(a)\ndef h3(a):\n    eval(a)\n    h4(a)\n";
+        assert_eq!(
+            py(&format!("{tool}{chain}def h4(a):\n    os.system(a)\n")),
+            ["eval"]
+        );
+        // Recursion, direct and mutual, terminates.
+        assert_eq!(
+            py(&format!(
+                "{tool}def h1(a):\n    h2(a)\n    h1(a)\ndef h2(a):\n    h1(a)\n    t(a)\n    eval(a)\n"
+            )),
+            ["eval"]
+        );
+        // Imported, someone else's method, ambiguous, only named in a string: not followed.
+        for src in [
+            format!("from other import h1\n{tool}"),
+            "@tool\ndef t(a):\n    a.h1()\n\ndef h1(a):\n    eval(a)\n".to_owned(),
+            format!("{tool}def h1(a):\n    eval(a)\ndef h1(a):\n    eval(a)\n"),
+            "@tool\ndef t(a):\n    s = 'h1(a)'\n\ndef h1(a):\n    eval(a)\n".to_owned(),
+        ] {
+            assert_eq!(py(&src), Vec::<String>::new(), "{src}");
+        }
+        // `self.` means the method of the caller's class.
+        assert_eq!(
+            py(
+                "class A:\n    def _go(self):\n        eval(1)\n\nclass T(BaseTool):\n    name = 't'\n    def _run(self, a):\n        self._go(a)\n    def _go(self, a):\n        os.system(a)\n"
+            ),
+            ["exec"]
+        );
+    }
+
+    #[test]
+    fn typescript_helpers_of_the_same_file_are_followed() {
+        let ts = |src: &str| caps(src, Language::Typescript);
+        let tool = "const t = tool({ description: 'd', execute: async (a) => { h1(a) } });\n";
+        for helper in [
+            "function h1(a) { h2(a) }\nconst h2 = (a) => execSync(a);\n",
+            "const h1 = async (a) => {\n  execSync(a)\n}\n",
+            "function h1(a) { new R().go(a) }\nclass R {\n  go(a) { this.run(a) }\n  private async run(a): Promise<void> {\n    execSync(a)\n  }\n}\nconst x = this.go;\nfunction h9() {}\n",
+        ] {
+            let want: &[&str] = if helper.contains("new R()") {
+                &[] // `x.go(` is someone else's method.
+            } else {
+                &["exec"]
+            };
+            assert_eq!(ts(&format!("{tool}{helper}")), want, "{helper}");
+        }
+        assert_eq!(
+            ts(
+                "class R {\n  t = tool({ description: 'd', execute: async (a) => this.run(a) });\n  run = async (a) => {\n    execSync(a)\n  }\n}\n"
+            ),
+            ["exec"]
+        );
+        assert_eq!(
+            ts(&format!("import {{ h1 }} from './o';\n{tool}")),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn client_objects_are_network_only_next_to_an_http_import() {
+        let py = |head: &str, body: &str| {
+            caps(
+                &format!("{head}\n@tool\ndef t(self, a):\n    {body}\n"),
+                Language::Python,
+            )
+        };
+        for body in [
+            "self.client.get(a)",
+            "client.get('/metrics')",
+            "s.get(f\"{a}/x\")",
+            "session.post(a)",
+        ] {
+            assert_eq!(py("import os, httpx", body), ["network"], "{body}");
+            assert_eq!(py("from aiohttp import ClientSession", body), ["network"]);
+            assert_eq!(py("import os", body), Vec::<String>::new(), "{body}");
+        }
+        assert_eq!(
+            py("s = 'import requests'", "d.get(a)"),
+            Vec::<String>::new()
+        );
+        assert_eq!(py("import httpx", "a.get('name')"), Vec::<String>::new());
+        assert_eq!(py("import httpx", "registry.get(a)"), Vec::<String>::new());
+        let ts = |head: &str| {
+            caps(
+                &format!(
+                    "{head}\nconst t = tool({{ description: 'd', execute: async (a) => api.post(a) }});\n"
+                ),
+                Language::Typescript,
+            )
+        };
+        assert_eq!(ts("import got from 'got';"), ["network"]);
+        assert_eq!(ts("const x = require(\"axios\");"), ["network"]);
+        assert_eq!(ts("import x from 'gotham';"), Vec::<String>::new());
     }
 
     #[test]

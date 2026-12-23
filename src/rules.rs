@@ -104,6 +104,8 @@ struct RawCapability {
     name: String,
     python: Vec<String>,
     typescript: Vec<String>,
+    requires_python: Option<String>,
+    requires_typescript: Option<String>,
     examples: Vec<String>,
     #[serde(default)]
     counter_examples: Vec<String>,
@@ -321,6 +323,10 @@ pub struct CapabilityRule {
     pub python: Vec<Regex>,
     /// Patterns for TypeScript and JavaScript bodies.
     pub typescript: Vec<Regex>,
+    /// The Python patterns count only in a file where this also matches (an import).
+    pub requires_python: Option<Regex>,
+    /// Same for TypeScript and JavaScript.
+    pub requires_typescript: Option<Regex>,
 }
 
 /// All compiled rules.
@@ -510,7 +516,12 @@ impl RuleSet {
                 let all = |ps: &[String]| -> Result<Vec<Regex>> {
                     ps.iter().map(|p| re(file, &c.name, p)).collect()
                 };
+                let requires = |p: &Option<String>| -> Result<Option<Regex>> {
+                    p.as_deref().map(|p| re(file, &c.name, p)).transpose()
+                };
                 set.capabilities.push(CapabilityRule {
+                    requires_python: requires(&c.requires_python)?,
+                    requires_typescript: requires(&c.requires_typescript)?,
                     python: all(&c.python)?,
                     typescript: all(&c.typescript)?,
                     name: c.name,

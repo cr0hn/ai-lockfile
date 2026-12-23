@@ -396,6 +396,26 @@ typescript = [
 examples = ["requests.get(u)", "httpx.AsyncClient()", "urllib.request.urlopen(u)", "await fetch(u)", "axios.post<T>(u)", "http.request(o)", "new WebSocket(u)"]
 counter_examples = ["requests.exceptions", "prefetch(x)", "repo.fetch(x)", "socket.on(e)"]
 
+# Calls on a client object (`self.client.get(u)`, `session.post(u)`): the receiver says nothing,
+# so they count only in a file that imports an HTTP library.
+[[capability]]
+name = "network"
+requires_python = '''(?m)^[ \t]*(?:from\s+|import\s+(?:[\w.]+(?:\s+as\s+\w+)?\s*,\s*)*)(?:requests|httpx|aiohttp|urllib3)\b'''
+requires_typescript = '''(?:\bfrom\s*|\brequire\s*\(\s*|\bimport\s*\(?\s*)["'](?:axios|node-fetch|undici|got)["'/]'''
+python = [
+  '''\.(?:post|put|patch|delete|request|stream)\s*\(''',
+  # `.get(` is mostly a dictionary: it needs a URL-like argument or a client-like receiver.
+  '''(?i)\.get\s*\(\s*(?:[rfbu]{0,2}["'][^"'\n]*/|\w*(?:url|uri|endpoint)\b)''',
+  '''(?i)(?:client|session|http|api)(?:\(\))?\.get\s*\(\s*(?:[^\s"')rfbu]|[rfbu](?:\w|\s*[,.)\[]))''',
+]
+typescript = [
+  '''\.(?:post|put|patch|delete|request|stream)\s*(?:<[^()]*>)?\(''',
+  '''(?i)\.get\s*(?:<[^()]*>)?\(\s*(?:["'`][^"'`\n]*/|\w*(?:url|uri|endpoint)\b)''',
+  '''(?i)(?:client|session|http|api)(?:\(\))?\.get\s*(?:<[^()]*>)?\(\s*[^\s"'`)]''',
+]
+examples = ["self.client.get(url)", "await client.get('/metrics')", "s.get(f\"{base}/x\")", "s.get(url)", "self._client.get(path)", "session.post(u, json=b)", "api.get<T>(`/x/${id}`)", "client.stream('GET', u)"]
+counter_examples = ["args.get(\"name\")", "d.get('k', 1)", "cache.get()", "_registry.get(name)", "statuses.get(mid)", "os.path.join(a)"]
+
 [[capability]]
 name = "sql"
 python = [

@@ -175,7 +175,7 @@ A trimmed excerpt of the `ai.lock` it wrote (real output):
 
 ```toml
 version = 1
-rules = "17c0917711568a715b363fb7c25697361bb58ebcc6f5d49847041eb8ccec7cfb"
+rules = "670a8f6a4839c8e2391b1508c19a47576602b91a5bae6095a7e514558e97f772"
 
 [[component]]
 id = "anthropic-sdk-python"

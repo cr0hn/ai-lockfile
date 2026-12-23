@@ -1,7 +1,7 @@
 # ai.lock format (version 1)
 
 `ai.lock` is TOML. It is written by `ai-lockfile generate` and compared by `ai-lockfile verify`
-and `ai-lockfile diff`. Do not edit it by hand.
+and `ai-lockfile diff`. Do not edit it by hand, except the [`[policy]`](#policy) table.
 
 ## Top level
 
@@ -19,6 +19,7 @@ and `ai-lockfile diff`. Do not edit it by hand.
 | `[[mcp]]` | MCP servers from config files and code. |
 | `[[prompt]]` | Prompts written inline in code (hash only). |
 | `[[file]]` | Instruction files, prompt files, skills, subagents, commands, MCP and agent configs (hash only). |
+| `[policy]` | Optional, hand-written. See [Policy](#policy). |
 
 Empty sections are omitted.
 
@@ -105,10 +106,59 @@ omitted when nothing is found or the implementation is not in the same file.
 
 The code read is, for Python, the decorated or registered `def` (class tools: `_run`, `run`,
 `_arun`, `arun`, `execute`, `_execute`); for TypeScript, the `execute`, `func`, `handler` or `run` entry or the function
-argument of the tool call, or the function it names. Detection is static and textual: only the
-same file, no imports followed, no calls to helpers followed, comments and strings ignored. So
-an absent capability is not a proof that the tool lacks it. A capability change also changes
-the tool's `sha256`, and `verify` / `diff` print it (`capabilities: + exec`).
+argument of the tool call, or the function it names, plus the functions and methods of the same
+file it calls (`helper(`, `self.helper(`, `this.helper(`), three calls deep. A name defined more
+than once is not followed. In a file that imports an HTTP library (`requests`, `httpx`,
+`aiohttp`, `urllib3`, `axios`, `node-fetch`, `undici`, `got`), `.post(`, `.put(`, `.patch(`,
+`.delete(`, `.request(`, `.stream(` on any object also count as `network`; `.get(` only when its
+argument looks like a URL (a literal with `/`, a name ending in `url`, `uri` or `endpoint`) or the
+object's name ends in `client`, `session`, `http` or `api`, since `.get(` is mostly a dictionary. Detection is static and textual: no imports followed, comments and strings
+ignored. So an absent capability is not a proof that the tool lacks it. A capability change also
+changes the tool's `sha256`, and `verify` / `diff` print it (`capabilities: + exec`).
+
+## Policy
+
+A `[policy]` table written by hand. `generate` keeps its text and comments (at the top if it
+was before the first `[[...]]` section, else at the end) and never adds one by itself;
+`generate --init-policy` adds a commented example when there is none. It is not part of the
+drift comparison or of `rules`: editing it is not a change for `verify` or `diff`. Comments
+anywhere else in the file are lost on `generate`.
+
+| Key | A violation is |
+|---|---|
+| `require` | a failed `--require` policy (`pinned-models`, `pinned-mcp`, `resolved-versions`, `guardrails`); merged with the flags |
+| `allowed-providers` | a provider not in the list, seen in a model, SDK, endpoint or env name (`unknown` is ignored) |
+| `allowed-models` | a model id matching none of the globs; runtime models are `env:NAME` |
+| `denied-models` | a model id matching one of the globs |
+| `denied-capabilities` | a tool with one of these [capabilities](#tool-capabilities) |
+| `allowed-mcp` | an MCP server name matching none of the globs |
+| `max-risk` | `verify` only: a change above `low`, `medium` or `high` (see [Risk levels](#risk-levels)) |
+
+All keys are optional; an empty `allowed-*` list allows nothing. `verify` and `audit` check
+the rules against the project as scanned now (without a policy, `audit` reads only the lock),
+print one `policy failed:` line per violation with `file:line` where known, and exit with 2.
+An unknown key or capability, a bad glob, or a policy written other than as a `[policy]` table
+is an error (exit 2), and `generate` leaves the file untouched.
+
+## Risk levels
+
+Every change printed by `verify` and `diff` (also `risk` in JSON) has a level, and the output
+starts with a count per level. The level is per item and takes its highest rule. It is
+informative: exit codes only depend on it through `max-risk`.
+
+| Level | Change |
+|---|---|
+| high | guardrail removed (also from one file, or a guardrail library or config) or downgraded (lower number, `DRAFT`, or version gone) |
+| high | MCP server that is new, or now runs something else, and is remote, or launched by `npx`, `uvx`, `docker`... without a version or digest |
+| high | tool gaining `exec`, `eval` or `fs-write` (new tools included) |
+| high | model going from pinned to alias or dynamic |
+| high | a provider the lock did not have |
+| medium | new or changed model |
+| medium | new, removed or changed tool (params, `network`, `sql`, `env`...) |
+| medium | new, removed or changed MCP server (version included) |
+| medium | prompt, instruction, skill, subagent or command file change |
+| medium | other guardrail or guardrail config change |
+| low | settings, env names, framework and SDK versions, other file hashes, removed model, added guardrail |
 
 ## AI config files
 

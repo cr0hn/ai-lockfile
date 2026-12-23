@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 
+import httpx
 import requests
 from langchain_core.tools import tool
 
@@ -55,3 +56,19 @@ def greet(name: str) -> str:
     """Greets. Never calls subprocess.run(x) or eval(x)."""
     # os.system("rm -rf /")
     return "open(x, 'w') " + name
+
+
+def _git(args: list) -> str:
+    return subprocess.check_output(["git", *args])
+
+
+@tool
+def git_log(limit: int) -> str:
+    """Shows the history."""
+    return _git(["log", f"-{limit}"])
+
+
+@tool
+def server_status(client: httpx.Client) -> str:
+    """Asks the server for its status."""
+    return client.get("/status").text

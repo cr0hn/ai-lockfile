@@ -58,12 +58,14 @@ fn every_capability_reaches_the_lock() {
         ("calculate", &["eval"]),
         ("delete_dir", &["fs-write"]),
         ("download", &["network"]),
+        ("git_log", &["exec"]),
         ("greet", &[]),
         ("list_files", &["fs-read"]),
         ("note", &["env", "fs-write", "network"]),
         ("read_secret", &["env"]),
         ("run_command", &["exec"]),
         ("run_query", &["sql"]),
+        ("server_status", &["network"]),
         ("shell", &["exec"]),
     ];
     let want: Vec<_> = want
