@@ -5,6 +5,7 @@
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use regex::Regex;
 use serde::Deserialize;
+use std::collections::HashMap;
 
 use crate::error::{Error, Result};
 use crate::hash::sha256_hex;
@@ -91,6 +92,21 @@ struct RawFile {
     host: Vec<RawHost>,
     #[serde(default)]
     capability: Vec<RawCapability>,
+    #[serde(default)]
+    module_aliases: ModuleAliases,
+}
+
+/// Modules whose imported names are rewritten before capability matching: module to the name
+/// the capability patterns use (`""`: its members are written bare).
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModuleAliases {
+    /// Python modules.
+    #[serde(default)]
+    pub python: HashMap<String, String>,
+    /// TypeScript and JavaScript modules, without the `node:` prefix.
+    #[serde(default)]
+    pub typescript: HashMap<String, String>,
 }
 
 /// The closed set of tool capabilities.
@@ -358,6 +374,8 @@ pub struct RuleSet {
     pub hosts: Vec<HostRule>,
     /// Capability rules.
     pub capabilities: Vec<CapabilityRule>,
+    /// Import aliases resolved for the capability rules.
+    pub module_aliases: ModuleAliases,
     /// SHA-256 of all rule files; changes when the rules change.
     pub digest: String,
 }
@@ -398,6 +416,7 @@ impl RuleSet {
             file_globs: GlobSet::empty(),
             hosts: vec![],
             capabilities: vec![],
+            module_aliases: ModuleAliases::default(),
             digest: String::new(),
         };
         let mut globs = GlobSetBuilder::new();
@@ -506,6 +525,10 @@ impl RuleSet {
                     provider: h.provider,
                 });
             }
+            set.module_aliases.python.extend(raw.module_aliases.python);
+            set.module_aliases
+                .typescript
+                .extend(raw.module_aliases.typescript);
             for c in raw.capability {
                 if !CAPABILITIES.contains(&c.name.as_str()) {
                     return Err(Error::invalid(

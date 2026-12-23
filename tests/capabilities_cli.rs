@@ -113,3 +113,68 @@ fn a_new_tool_is_listed_with_its_capabilities() {
         .stdout(contains("+ tool tools.py wipe"))
         .stdout(contains("capabilities=fs-write"));
 }
+
+#[test]
+fn aliased_imports_do_not_evade_a_denied_capability() {
+    let ts = |import: &str, call: &str| {
+        format!(
+            "import {{ tool }} from \"ai\";\n{import}\nexport const t = tool({{ description: \"d\", execute: async (c) => {call} }});\n"
+        )
+    };
+    let py = |import: &str, call: &str| format!("{import}\n\n@tool\ndef t(c):\n    {call}\n");
+    let cases = [
+        ("a.py", py("from subprocess import run", "run(c)")),
+        ("a.py", py("import subprocess as sp", "sp.run(c)")),
+        ("a.py", py("from os import system", "system(c)")),
+        (
+            "a.ts",
+            ts("import * as sh from \"child_process\";", "sh.exec(c)"),
+        ),
+        (
+            "a.ts",
+            ts("const { exec } = require(\"child_process\");", "exec(c)"),
+        ),
+        (
+            "a.ts",
+            ts("import { execSync as x } from \"child_process\";", "x(c)"),
+        ),
+    ];
+    for (file, source) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(file), &source).unwrap();
+        run(&dir, "generate").success();
+        let lock = dir.path().join("ai.lock");
+        let mut text = fs::read_to_string(&lock).unwrap();
+        text.push_str("\n[policy]\ndenied-capabilities = [\"exec\"]\n");
+        fs::write(&lock, text).unwrap();
+        run(&dir, "verify").code(2);
+    }
+}
+
+#[test]
+fn following_thousands_of_typescript_helpers_is_fast() {
+    use std::fmt::Write;
+    const N: usize = 20_000;
+    let mut source =
+        String::from("export const t = tool({ description: 'd', execute: async () => {\n");
+    for i in 0..N {
+        writeln!(source, "  f{i}();").unwrap();
+    }
+    source.push_str("} });\n");
+    for i in 0..N {
+        writeln!(source, "function f{i}() {{ return {i}; }}").unwrap();
+    }
+    source.push_str("function last() { eval('1') }\n");
+    source = source.replacen("  f0();\n", "  f0();\n  last();\n", 1);
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("big.ts"), source).unwrap();
+    let started = std::time::Instant::now();
+    run(&dir, "generate").success();
+    let elapsed = started.elapsed();
+    assert_eq!(
+        capabilities(&dir),
+        [("t".to_owned(), vec!["eval".to_owned()])]
+    );
+    // Debug build on a loaded machine (1.5 s idle); quadratic following takes minutes.
+    assert!(elapsed.as_secs() < 20, "{elapsed:?}");
+}

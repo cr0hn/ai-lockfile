@@ -112,7 +112,11 @@ than once is not followed. In a file that imports an HTTP library (`requests`, `
 `aiohttp`, `urllib3`, `axios`, `node-fetch`, `undici`, `got`), `.post(`, `.put(`, `.patch(`,
 `.delete(`, `.request(`, `.stream(` on any object also count as `network`; `.get(` only when its
 argument looks like a URL (a literal with `/`, a name ending in `url`, `uri` or `endpoint`) or the
-object's name ends in `client`, `session`, `http` or `api`, since `.get(` is mostly a dictionary. Detection is static and textual: no imports followed, comments and strings
+object's name ends in `client`, `session`, `http` or `api`, since `.get(` is mostly a dictionary. Names
+imported from the modules listed in `[module_aliases]` (`rules/common.toml`) are read under their
+canonical form (`import subprocess as sp; sp.run(`, `from os import system; system(`,
+`const { exec: go } = require("node:child_process"); go(`). Detection is static and textual: imports
+are never followed to another file, comments and strings are
 ignored. So an absent capability is not a proof that the tool lacks it. A capability change also
 changes the tool's `sha256`, and `verify` / `diff` print it (`capabilities: + exec`).
 
@@ -121,8 +125,20 @@ changes the tool's `sha256`, and `verify` / `diff` print it (`capabilities: + ex
 A `[policy]` table written by hand. `generate` keeps its text and comments (at the top if it
 was before the first `[[...]]` section, else at the end) and never adds one by itself;
 `generate --init-policy` adds a commented example when there is none. It is not part of the
-drift comparison or of `rules`: editing it is not a change for `verify` or `diff`. Comments
-anywhere else in the file are lost on `generate`.
+drift comparison or of `rules`: editing it is not a change for `verify`, nor for `diff`
+against the project. Comments anywhere else in the file are lost on `generate`.
+
+**Removing or weakening the policy passes `verify`**, which only sees the committed lock.
+`diff BASE_LOCK HEAD_LOCK` catches it: the table added or removed, and each key added, removed
+or changed, is a `high` change (section `policy`). For a pull request, for example:
+
+```sh
+git show origin/main:ai.lock > /tmp/base.lock
+ai-lockfile diff /tmp/base.lock ai.lock
+```
+
+`diff` exits with 0 even with changes, so also protect the file with a `CODEOWNERS` entry
+(`/ai.lock @your-org/your-reviewers`) and require code owner review on the main branch.
 
 | Key | A violation is |
 |---|---|
@@ -139,7 +155,8 @@ All keys are optional; an empty `allowed-*` list allows nothing. `verify` and `a
 the rules against the project as scanned now (without a policy, `audit` reads only the lock),
 print one `policy failed:` line per violation with `file:line` where known, and exit with 2.
 An unknown key or capability, a bad glob, or a policy written other than as a `[policy]` table
-is an error (exit 2), and `generate` leaves the file untouched.
+is an error (exit 2), and `generate` leaves the file untouched. The same when the lock cannot
+be parsed (merge conflict markers) and has something that looks like a policy.
 
 ## Risk levels
 
@@ -186,6 +203,8 @@ Runs with `--online` or `osv = "warn"|"fail"`, never otherwise (`diff` and `gene
 `GET /v1/vulns/{id}` for each advisory returned. 10 second timeout per request; any error exits
 with 2. `verify --online` exits with 2 on any vulnerability, also with `osv = "warn"`;
 `audit --online` only reports unless `osv = "fail"`. Which packages are sent: see the README.
+An MCP package is held back when its arguments, the file that declares it or the project
+configuration may point to another registry.
 JSON output gets an `osv` object (`checked`, `vulnerabilities`, `not_checked`).
 `AI_LOCKFILE_OSV_URL` replaces the API address and exists for tests only.
 

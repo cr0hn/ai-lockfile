@@ -323,6 +323,7 @@ typescript = [
   '''(?:^|[^.\w$])(?:exec|spawn|execa|execaCommand)\s*\(''',
   '''\b(?:child_process|childProcess|cp)\.(?:exec|spawn|fork)\s*\(''',
   '''\b(?:Deno\.(?:run|Command)|Bun\.(?:spawn|spawnSync))\s*\(''',
+  '''\brequire\s*\(\s*["'](?:node:)?child_process["']\s*\)\s*\.\s*(?:exec|spawn|fork)\w*\s*\(''',
   '''\bshell\s*:\s*true\b''',
 ]
 examples = ["subprocess.run(cmd)", "os.system(c)", "x(shell=True)", "execSync(c)", "exec(c, cb)", "Deno.run({})", "Bun.spawn([c])"]
@@ -330,7 +331,10 @@ counter_examples = ["subprocess.PIPE", "re.exec(s)", "os.path.join(a)", "spawner
 
 [[capability]]
 name = "eval"
-python = ['''(?:^|[^.\w])(?:eval|exec|compile)\s*\(''']
+python = [
+  '''(?:^|[^.\w])(?:eval|exec|compile)\s*\(''',
+  '''\bbuiltins\.(?:eval|exec|compile)\s*\(''',
+]
 typescript = [
   '''(?:^|[^.\w$])eval\s*\(''',
   '''\bnew\s+Function\s*\(''',
@@ -443,3 +447,34 @@ python = [
 typescript = ['''\b(?:process\.env|Deno\.env|Bun\.env|import\.meta\.env)\b''']
 examples = ["os.environ[\"K\"]", "os.getenv('K')", "process.env.K"]
 counter_examples = ["os.environment", "my_getenv(x)", "process.envelope"]
+
+# --- Import aliases resolved before capability matching (same file only) ---
+# `import subprocess as sp; sp.run(c)` and `from subprocess import run; run(c)` are read as
+# `subprocess.run(c)`. The value is the name the patterns above use; "" writes members bare.
+
+[module_aliases.python]
+aiohttp = "aiohttp"
+asyncio = "asyncio"
+builtins = ""
+glob = "glob"
+httpx = "httpx"
+os = "os"
+pathlib = "pathlib"
+requests = "requests"
+shutil = "shutil"
+smtplib = "smtplib"
+socket = "socket"
+subprocess = "subprocess"
+urllib = "urllib"
+websockets = "websockets"
+
+[module_aliases.typescript]
+axios = "axios"
+child_process = "child_process"
+fs = "fs"
+"fs/promises" = "fsp"
+http = "http"
+https = "https"
+net = "net"
+"node-fetch" = "fetch"
+vm = "vm"

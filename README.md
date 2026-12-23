@@ -409,9 +409,21 @@ variable names, URLs, or packages that are not from a public registry. A package
 sent only when its lockfile says so (`uv.lock`, `poetry.lock`, `Pipfile.lock`,
 `package-lock.json`, Yarn 1 `yarn.lock`). `pnpm-lock.yaml`, `bun.lock`, Yarn Berry,
 `pdm.lock` and `requirements.txt` do not prove the registry, so their packages are
-listed as "Not checked". MCP packages have no lockfile: they are skipped when the
-project's `.npmrc`, `pyproject.toml`, `uv.toml`, the command or its env names point
-to another index, but a registry set only in your user configuration cannot be seen.
+listed as "Not checked".
+
+MCP packages have no lockfile, so one is sent only when nothing points its package
+manager elsewhere. It is listed as "Not checked", with the reason, when:
+
+- its arguments have a registry, index or config option (`--registry`,
+  `--@scope:registry`, `-i`, `--index-url`, `--find-links`, `--no-index`...);
+- the file that declares it mentions a registry env name (`npm_config_*registry*`,
+  `UV_INDEX_URL`, `PIP_INDEX_URL`, `UV_CONFIG_FILE`...), `cwd` or `envFile`, even if
+  it belongs to another server in that file;
+- `.npmrc`, `.yarnrc`, `.yarnrc.yml`, `pnpm-workspace.yaml`, `bunfig.toml` (npm) or
+  `uv.toml`, `pyproject.toml`, `pip.conf`, `pip.ini` (PyPI), in its directory or above
+  it inside the project, set another registry or index.
+
+A registry set only in your user configuration or shell environment cannot be seen.
 
 ### Policy
 
@@ -427,8 +439,9 @@ max-risk = "medium"
 ```
 
 `verify` and `audit` check it against the current project and exit with 2 on any
-violation. `generate` keeps it, and editing it is not reported as a change. All keys
-are in [docs/format.md](docs/format.md#policy).
+violation. `generate` keeps it. `verify` does not notice an edit to it; `ai-lockfile diff
+BASE_LOCK HEAD_LOCK` reports it as a `high` change, so run that on pull requests and put
+`ai.lock` under `CODEOWNERS`. All keys are in [docs/format.md](docs/format.md#policy).
 
 Pin the `ai-lockfile` version in the build and upgrade it on purpose. A release with
 new detection rules makes `verify` report "Detection rules changed" until you

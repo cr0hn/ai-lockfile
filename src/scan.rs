@@ -1,6 +1,7 @@
 //! Walks a project, applies the rules and builds the [`Lock`]. Reads files only; never
 //! runs code, never reads `.env` files with values, never touches the network.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
@@ -645,17 +646,16 @@ fn source(
                 .name("name")
                 .map(|m| m.as_str().to_owned())
                 .filter(|n| !KEYWORDS.contains(&n.as_str()));
+            let helpers = helpers.get_or_insert_with(|| Helpers::new(rules, &lexed, lang));
             let tool = if lang == Language::Python {
                 python_match(&lexed, &t.id, whole.start(), whole.end())
             } else {
-                ts_tool(&lexed, whole.start(), whole.end(), named)
+                ts_tool(helpers, whole.start(), whole.end(), named)
             };
             if let Some((name, params, sha256, bodies)) = tool {
-                let bodies = helpers
-                    .get_or_insert_with(|| Helpers::new(&lexed, lang))
-                    .reachable(bodies);
+                let bodies = helpers.reachable(bodies);
                 acc.tools.push(Tool {
-                    capabilities: capabilities(rules, &lexed, &bodies, lang),
+                    capabilities: capabilities(rules, &lexed, &bodies, &helpers.aliases, lang),
                     file: rel.to_owned(),
                     name,
                     rule: t.id.clone(),
@@ -723,7 +723,17 @@ type Found = (String, Vec<String>, String, Vec<Range>);
 type Range = (usize, usize);
 
 /// Capabilities whose patterns match inside `bodies`, outside string literals.
-fn capabilities(rules: &RuleSet, lexed: &Lexed, bodies: &[Range], lang: Language) -> Vec<String> {
+fn capabilities(
+    rules: &RuleSet,
+    lexed: &Lexed,
+    bodies: &[Range],
+    aliases: &Aliases,
+    lang: Language,
+) -> Vec<String> {
+    let bodies: Vec<Body> = bodies
+        .iter()
+        .map(|&range| Body::new(lexed, range, aliases))
+        .collect();
     let mut out: Vec<String> = rules
         .capabilities
         .iter()
@@ -740,15 +750,15 @@ fn capabilities(rules: &RuleSet, lexed: &Lexed, bodies: &[Range], lang: Language
             {
                 return false;
             }
-            bodies.iter().any(|&(a, b)| {
+            bodies.iter().any(|body| {
                 patterns.iter().any(|re| {
-                    re.find_iter(&lexed.code[a..b]).any(|m| {
+                    re.find_iter(&body.text).any(|m| {
                         // A pattern may consume the character before the call: judge the call.
                         let word = m
                             .as_str()
                             .find(|ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_'))
                             .unwrap_or(0);
-                        !in_literal(lexed, a + m.start() + word)
+                        !in_literal(lexed, body.original(m.start() + word))
                     })
                 })
             })
@@ -760,6 +770,177 @@ fn capabilities(rules: &RuleSet, lexed: &Lexed, bodies: &[Range], lang: Language
     out
 }
 
+/// Local name -> what the capability patterns call it (`sp` -> `subprocess`,
+/// `run` -> `subprocess.run`), from the imports of one file.
+type Aliases = HashMap<String, String>;
+
+static PY_FROM: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?m)(?:^|[;:])[ \t]*from[ \t]+([\w.]+)[ \t]+import\b[ \t]*(\([^)]*\)|(?:\\\r?\n|[^\n;])+)",
+    )
+    .expect("valid regex")
+});
+static PY_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)(?:^|[;:])[ \t]*import[ \t]+((?:\\\r?\n|[^\n;])+)").expect("valid regex")
+});
+static TS_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"\bimport\s+([\w$\s,*{}]+?)\s*\bfrom\s*["']([^"'\n]+)["']"#).expect("valid regex")
+});
+/// `const x = require("m")`, `const { a: b } = await import("m")`, `import x = require("m")`.
+static TS_REQUIRE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r#"\b(?:const|let|var|import)\s+(\{[^{}=]*\}|[A-Za-z_$][\w$]*)\s*(?::[^=\n]+)?=\s*(?:await\s+)?(?:require|import)\s*\(\s*["']([^"'\n]+)["']\s*\)"#,
+    )
+    .expect("valid regex")
+});
+
+/// `a`, `a as b`, `a: b` -> (imported, local).
+fn imported(item: &str) -> (&str, &str) {
+    let item = item.trim_matches(|c: char| c.is_whitespace() || "()\\".contains(c));
+    let item = item.strip_prefix("type ").unwrap_or(item);
+    let mut words = item
+        .split(|c: char| c.is_whitespace() || c == ':')
+        .filter(|w| !w.is_empty() && *w != "\\");
+    let name = words.next().unwrap_or_default();
+    (name, words.find(|w| *w != "as").unwrap_or(name))
+}
+
+/// The imported names of the modules the rules list; imports are never followed to a file.
+fn aliases(rules: &RuleSet, lexed: &Lexed, lang: Language) -> Aliases {
+    let mut out = Aliases::new();
+    let mut add = |local: &str, full: String| {
+        if !local.is_empty() && local != full {
+            out.insert(local.to_owned(), full);
+        }
+    };
+    let member = |canon: &str, name: &str| match canon {
+        "" => name.to_owned(),
+        _ => format!("{canon}.{name}"),
+    };
+    let code = lexed.code.as_str();
+    let real = |c: &regex::Captures| {
+        let m = c.get(0).expect("group 0");
+        // The match may start at the `;` or `:` before the keyword.
+        let skip = m.len() - m.as_str().trim_start_matches([';', ':', ' ', '\t']).len();
+        !in_literal(lexed, m.start() + skip)
+    };
+    if lang == Language::Python {
+        let modules = &rules.module_aliases.python;
+        // `urllib.request` -> the canonical name of `urllib`, then `.request`.
+        let canonical = |module: &str| {
+            let (root, rest) = module.split_at(module.find('.').unwrap_or(module.len()));
+            modules.get(root).map(|c| (c.clone(), rest.to_owned()))
+        };
+        for c in PY_FROM.captures_iter(code).filter(real) {
+            if let Some((canon, rest)) = canonical(&c[1]) {
+                for (name, local) in c[2].split(',').map(imported) {
+                    add(local, member(&format!("{canon}{rest}"), name));
+                }
+            }
+        }
+        for c in PY_IMPORT.captures_iter(code).filter(real) {
+            for (module, local) in c[1].split(',').map(imported) {
+                if module != local
+                    && let Some((canon, rest)) = canonical(module)
+                    && !canon.is_empty()
+                {
+                    add(local, format!("{canon}{rest}"));
+                } else if module == "builtins" && module != local {
+                    add(local, module.to_owned());
+                }
+            }
+        }
+    } else {
+        let imports = TS_IMPORT
+            .captures_iter(code)
+            .chain(TS_REQUIRE.captures_iter(code));
+        for c in imports.filter(real) {
+            let module = c[2].strip_prefix("node:").unwrap_or(&c[2]);
+            let Some(canon) = rules.module_aliases.typescript.get(module) else {
+                continue;
+            };
+            let clause = &c[1];
+            let (outside, inside) = match clause.split_once('{') {
+                Some((before, rest)) => (before, rest.split('}').next().unwrap_or_default()),
+                None => (clause, ""),
+            };
+            for (name, local) in outside.split(',').map(imported) {
+                // `x`, `* as x`: the whole module.
+                if !name.is_empty() && name != "type" {
+                    add(local, canon.clone());
+                }
+            }
+            for (name, local) in inside.split(',').map(imported) {
+                if name == "default" {
+                    add(local, canon.clone());
+                } else {
+                    add(local, member(canon, name));
+                }
+            }
+        }
+    }
+    out
+}
+
+static IDENTIFIER: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"[A-Za-z0-9_$]+").expect("valid regex"));
+
+/// One body as the capability patterns read it: aliases replaced by their canonical names.
+struct Body<'a> {
+    text: Cow<'a, str>,
+    start: usize,
+    /// Replacements: range in `text`, then the offsets of the replaced name in the file.
+    replaced: Vec<(Range, Range)>,
+}
+
+impl<'a> Body<'a> {
+    fn new(lexed: &'a Lexed, (start, end): Range, aliases: &Aliases) -> Self {
+        let code = &lexed.code[start..end];
+        let mut text = String::new();
+        let mut replaced = Vec::new();
+        let mut done = 0;
+        if !aliases.is_empty() {
+            for m in IDENTIFIER.find_iter(code) {
+                let Some(full) = aliases.get(m.as_str()) else {
+                    continue;
+                };
+                // `x.run` is a member of `x`, not the imported `run`.
+                if code[..m.start()].trim_end().ends_with('.')
+                    || in_literal(lexed, start + m.start())
+                {
+                    continue;
+                }
+                text.push_str(&code[done..m.start()]);
+                let at = text.len();
+                text.push_str(full);
+                replaced.push(((at, text.len()), (start + m.start(), start + m.end())));
+                done = m.end();
+            }
+        }
+        let text = if replaced.is_empty() {
+            Cow::Borrowed(code)
+        } else {
+            text.push_str(&code[done..]);
+            Cow::Owned(text)
+        };
+        Self {
+            text,
+            start,
+            replaced,
+        }
+    }
+
+    /// Offset in the file of the offset `pos` of `text`.
+    fn original(&self, pos: usize) -> usize {
+        let i = self.replaced.partition_point(|r| r.0.0 <= pos);
+        match i.checked_sub(1).map(|i| self.replaced[i]) {
+            None => self.start + pos,
+            Some(((_, end), (from, _))) if pos < end => from,
+            Some(((_, end), (_, to))) => to + (pos - end),
+        }
+    }
+}
+
 /// How many calls deep a tool body is followed into functions of its own file.
 const HELPER_DEPTH: usize = 3;
 
@@ -769,9 +950,26 @@ static PY_ANY_DEF: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?m)^([ \t]*)(?:(?:async\s+)?def\s+([A-Za-z_]\w*)\s*(\()|class\s)")
         .expect("valid regex")
 });
+/// The start of a `function name` or `const name` declaration.
 static TS_DECLARED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:function\s*\*?|const|let|var)\s+([A-Za-z_$][\w$]*)").expect("valid regex")
+    Regex::new(
+        r"\b(?:(?P<function>function)(?:\s*\*\s*|\s+)|(?:const|let|var)\s+)(?P<name>[A-Za-z_$][\w$]*)",
+    )
+    .expect("valid regex")
 });
+/// What follows the name when it declares a function: its parameter list, or a value.
+static TS_PARAMS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*(?:<[^()]*>)?(?P<open>\()(?:$|[^>=])").expect("valid regex"));
+static TS_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s*(?::(?:[^=;]|=>)*)?=(?P<value>)(?:$|[^>=])").expect("valid regex")
+});
+
+/// Where the parameter list or the value of a TypeScript declaration starts.
+#[derive(Clone, Copy)]
+enum Declaration {
+    Function(usize),
+    Value(usize),
+}
 /// A class method (`async name(`) or a property holding an arrow (`name = async (`).
 static TS_METHOD: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
@@ -792,21 +990,23 @@ struct Helpers<'a> {
     defs: HashMap<&'a str, Vec<Def>>,
     /// Python: offsets of the `def` names and their class, to know where a call sits.
     scopes: Vec<(usize, Option<usize>)>,
-    /// TypeScript: names declared as functions or variables.
-    declared: HashSet<&'a str>,
-    /// Their bodies, resolved on first call (each lookup compiles a regex).
+    /// TypeScript: functions and variables by name; `None` when declared more than once.
+    declared: HashMap<&'a str, Option<Declaration>>,
+    /// Their bodies, resolved on first call.
     functions: HashMap<&'a str, Option<Range>>,
+    aliases: Aliases,
 }
 
 impl<'a> Helpers<'a> {
-    fn new(lexed: &'a Lexed, lang: Language) -> Self {
+    fn new(rules: &RuleSet, lexed: &'a Lexed, lang: Language) -> Self {
         let mut out = Self {
             lexed,
             lang,
             defs: HashMap::new(),
             scopes: Vec::new(),
-            declared: HashSet::new(),
+            declared: HashMap::new(),
             functions: HashMap::new(),
+            aliases: aliases(rules, lexed, lang),
         };
         let code = lexed.code.as_str();
         if lang == Language::Python {
@@ -834,7 +1034,26 @@ impl<'a> Helpers<'a> {
             }
         } else {
             for c in TS_DECLARED.captures_iter(code) {
-                out.declared.insert(c.get(1).expect("name").as_str());
+                let whole = c.get(0).expect("group 0");
+                if in_literal(lexed, whole.start() + 1) {
+                    continue;
+                }
+                let tail = &code[whole.end()..];
+                let declaration = if c.name("function").is_some() {
+                    TS_PARAMS.captures(tail).map(|t| {
+                        Declaration::Function(whole.end() + t.name("open").expect("open").start())
+                    })
+                } else {
+                    TS_VALUE.captures(tail).map(|t| {
+                        Declaration::Value(whole.end() + t.name("value").expect("value").start())
+                    })
+                };
+                if let Some(declaration) = declaration {
+                    out.declared
+                        .entry(c.name("name").expect("name").as_str())
+                        .and_modify(|d| *d = None)
+                        .or_insert(Some(declaration));
+                }
             }
             for c in TS_METHOD.captures_iter(code) {
                 let name = c.get(1).expect("name");
@@ -861,15 +1080,28 @@ impl<'a> Helpers<'a> {
         out
     }
 
+    /// Body of the TypeScript function called `name` declared once in this file (`function
+    /// name(`, or a variable holding an arrow or function expression).
+    fn function(&mut self, name: &str) -> Option<Range> {
+        let lexed = self.lexed;
+        let (&name, &declaration) = self.declared.get_key_value(name)?;
+        *self
+            .functions
+            .entry(name)
+            .or_insert_with(|| match declaration? {
+                Declaration::Function(open) => ts_block(lexed, open),
+                Declaration::Value(from) => {
+                    let end = ts_expression_end(lexed, from);
+                    let value = &lexed.code[from..end];
+                    (value.contains("=>") || value.contains("function")).then_some((from, end))
+                }
+            })
+    }
+
     /// Body of the function a call means: `own` for `self.name(` / `this.name(`.
     fn resolve(&mut self, name: &str, own: bool, at: usize) -> Option<Range> {
         if self.lang != Language::Python && !own {
-            let lexed = self.lexed;
-            let name = *self.declared.get(name)?;
-            return *self
-                .functions
-                .entry(name)
-                .or_insert_with(|| ts_function_body(lexed, name));
+            return self.function(name);
         }
         let all = self.defs.get(name)?;
         // A bare call means a function outside any class; `self.` one of the caller's class,
@@ -894,6 +1126,7 @@ impl<'a> Helpers<'a> {
     fn reachable(&mut self, mut bodies: Vec<Range>) -> Vec<Range> {
         let lexed = self.lexed;
         let mut from = 0;
+        let mut seen: HashSet<Range> = bodies.iter().copied().collect();
         for _ in 0..HELPER_DEPTH {
             let to = bodies.len();
             for i in from..to {
@@ -921,7 +1154,7 @@ impl<'a> Helpers<'a> {
                         None => false,
                     };
                     if let Some(body) = self.resolve(name.as_str(), own, at)
-                        && !bodies.contains(&body)
+                        && seen.insert(body)
                     {
                         bodies.push(body);
                     }
@@ -1030,32 +1263,6 @@ fn ts_block(lexed: &Lexed, open: usize) -> Option<Range> {
     Some((brace, closing(lexed, brace)? + 1))
 }
 
-/// Body of the function called `name` declared once in this file (`function name(`, or a
-/// variable holding an arrow or function expression).
-fn ts_function_body(lexed: &Lexed, name: &str) -> Option<Range> {
-    let code = &lexed.code;
-    let name = regex::escape(name);
-    let re = Regex::new(&format!(
-        r"(?:\bfunction\s*\*?\s*{name}\s*(?:<[^()]*>)?(?P<open>\()|\b(?:const|let|var)\s+{name}\s*(?::(?:[^=;]|=>)*)?=(?P<value>))(?:$|[^>=])"
-    ))
-    .ok()?;
-    // `$` is a word character in JavaScript but not for `\b`: the names here are plain.
-    let mut found = re
-        .captures_iter(code)
-        .filter(|c| !in_literal(lexed, c.get(0).expect("group 0").start() + 1));
-    let c = found.next()?;
-    if found.next().is_some() {
-        return None;
-    }
-    if let Some(open) = c.name("open") {
-        return ts_block(lexed, open.start());
-    }
-    let from = c.name("value")?.start();
-    let end = ts_expression_end(lexed, from);
-    let value = &code[from..end];
-    (value.contains("=>") || value.contains("function")).then_some((from, end))
-}
-
 static TS_REFERENCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:[A-Za-z_$][\w$]*)$").expect("valid regex"));
 
@@ -1064,13 +1271,13 @@ const TS_BODY_KEYS: &[&str] = &["execute", "func", "handler", "run"];
 
 /// Code that implements a TS tool: the `execute`/`func`/`handler`/`run` entries of its object
 /// and the function arguments of the call, following a name to a function of the same file.
-fn ts_bodies(lexed: &Lexed, entries: &[Range], args: &[Range]) -> Vec<Range> {
-    let code = &lexed.code;
+fn ts_bodies(helpers: &mut Helpers, entries: &[Range], args: &[Range]) -> Vec<Range> {
+    let code = &helpers.lexed.code;
     let mut out = Vec::new();
     let mut value = |a: usize, b: usize| {
         let text = code[a..b].trim();
         if TS_REFERENCE.is_match(text) {
-            out.extend(ts_function_body(lexed, text));
+            out.extend(helpers.function(text));
         } else if text.contains("=>") || text.starts_with("function") || text.starts_with("async ")
         {
             out.push((a, b));
@@ -2413,7 +2620,13 @@ fn json_schema_params(lexed: &Lexed, brace: usize) -> Option<(Vec<String>, Strin
     Some((params, normalize_ws(&lexed.code[brace..=bclose])))
 }
 
-fn ts_tool(lexed: &Lexed, start: usize, end: usize, named: Option<String>) -> Option<Found> {
+fn ts_tool(
+    helpers: &mut Helpers,
+    start: usize,
+    end: usize,
+    named: Option<String>,
+) -> Option<Found> {
+    let lexed = helpers.lexed;
     let open = lexed.code[start..end].rfind('(').map(|i| i + start)?;
     let close = closing(lexed, open)?;
     // `server.tool("name", ...)`: the name is the first argument, not a key.
@@ -2479,7 +2692,7 @@ fn ts_tool(lexed: &Lexed, start: usize, end: usize, named: Option<String>) -> Op
         })
         .unwrap_or_default();
     let decl = format!("{description}\n{schema_text}");
-    let bodies = ts_bodies(lexed, &entries, &args);
+    let bodies = ts_bodies(helpers, &entries, &args);
     Some((name, params, sha256_text(decl.as_bytes()), bodies))
 }
 
@@ -3546,6 +3759,169 @@ mod tests {
         ] {
             assert_eq!(ts_caps(yes), [cap], "{yes}");
             assert!(!ts_caps(no).iter().any(|c| c == cap), "{no}");
+        }
+    }
+
+    #[test]
+    fn python_import_aliases_are_resolved() {
+        let py = |imports: &str, body: &str| {
+            caps(
+                &format!("{imports}\n\n@tool\ndef t(a):\n    {body}\n"),
+                Language::Python,
+            )
+        };
+        for (imports, body, cap) in [
+            ("from subprocess import run", "run(a)", "exec"),
+            ("from subprocess import run as r", "r(a)", "exec"),
+            (
+                "from subprocess import (\n    PIPE,\n    Popen as P,  # c\n)",
+                "P(a)",
+                "exec",
+            ),
+            ("from subprocess import PIPE, \\\n    run", "run(a)", "exec"),
+            ("import subprocess as sp", "sp.run(a)", "exec"),
+            ("import json, subprocess as sp", "sp.run(a)", "exec"),
+            ("from os import system", "system(a)", "exec"),
+            (
+                "try: from os import system\nexcept ImportError: pass",
+                "system(a)",
+                "exec",
+            ),
+            ("import os as o", "o.system(a)", "exec"),
+            ("from builtins import eval as e", "e(a)", "eval"),
+            ("import builtins as b", "b.eval(a)", "eval"),
+            ("import builtins", "builtins.exec(a)", "eval"),
+            ("from shutil import rmtree", "rmtree(a)", "fs-write"),
+            ("from os import remove as rm", "rm(a)", "fs-write"),
+            ("from os import listdir", "listdir(a)", "fs-read"),
+            ("import requests as r", "r.get(a)", "network"),
+            ("from requests import get", "get(a)", "network"),
+            ("import httpx as h", "h.post(a)", "network"),
+            (
+                "from socket import create_connection as cc",
+                "cc(a)",
+                "network",
+            ),
+            ("from os import environ as E", "return E['K']", "env"),
+        ] {
+            assert_eq!(py(imports, body), [cap], "{imports}; {body}");
+        }
+        for (imports, body) in [
+            ("def run(c):\n    return c", "run(a)"),
+            ("from helpers import run", "run(a)"),
+            ("from .subprocess import run", "run(a)"),
+            ("# from subprocess import run", "run(a)"),
+            ("s = \"from subprocess import run\"", "run(a)"),
+            ("from subprocess import run", "a.run(a)"),
+            ("from subprocess import run", "a = \"run(x)\""),
+            ("from subprocess import run", "runner(a)"),
+        ] {
+            assert_eq!(py(imports, body), Vec::<String>::new(), "{imports}; {body}");
+        }
+    }
+
+    #[test]
+    fn typescript_import_aliases_are_resolved() {
+        let ts = |imports: &str, body: &str| {
+            caps(
+                &format!(
+                    "{imports}\nconst t = tool({{ description: 'd', execute: async (a) => {{ {body}\n }} }});\n"
+                ),
+                Language::Typescript,
+            )
+        };
+        for (imports, body, cap) in [
+            ("import * as sh from 'child_process';", "sh.exec(a)", "exec"),
+            (
+                "import sh from \"node:child_process\";",
+                "sh.spawn(a)",
+                "exec",
+            ),
+            (
+                "const { exec: go } = require(\"child_process\");",
+                "go(a)",
+                "exec",
+            ),
+            (
+                "const sh = require('node:child_process');",
+                "sh.fork(a)",
+                "exec",
+            ),
+            (
+                "const sh = await import('child_process');",
+                "sh.exec(a)",
+                "exec",
+            ),
+            (
+                "import { execSync as x } from \"child_process\";",
+                "x(a)",
+                "exec",
+            ),
+            (
+                "import {\n  type ChildProcess,\n  spawn as s,\n} from 'child_process';",
+                "s(a)",
+                "exec",
+            ),
+            ("", "require('child_process').exec(a)", "exec"),
+            (
+                "import * as v from 'node:vm';",
+                "v.runInNewContext(a)",
+                "eval",
+            ),
+            (
+                "import { runInThisContext } from 'vm';",
+                "runInThisContext(a)",
+                "eval",
+            ),
+            ("import f from 'fs';", "f.rmSync(a)", "fs-write"),
+            (
+                "import { rm } from 'node:fs/promises';",
+                "await rm(a)",
+                "fs-write",
+            ),
+            (
+                "import { promises as p } from 'fs';",
+                "await p.readFile(a)",
+                "fs-read",
+            ),
+            ("import ax from 'axios';", "ax.post(a)", "network"),
+            ("import h from 'node:https';", "h.request(a)", "network"),
+            ("import f2 from 'node-fetch';", "await f2(a)", "network"),
+        ] {
+            assert_eq!(ts(imports, body), [cap], "{imports} {body}");
+        }
+        for (imports, body) in [
+            ("function exec2(c) { return c }", "exec2(a)"),
+            ("import { exec as go } from './shell';", "go(a)"),
+            ("// import * as sh from 'child_process';", "sh.exec(a)"),
+            ("import * as sh from 'child_process';", "a.sh.exec(a)"),
+            ("import { rm } from 'fs';", "map.rm(a)"),
+        ] {
+            assert_eq!(ts(imports, body), Vec::<String>::new(), "{imports} {body}");
+        }
+    }
+
+    #[test]
+    fn typescript_declarations_are_followed_when_unique() {
+        let ts = |decls: &str| {
+            caps(
+                &format!("{decls}\nconst t = tool({{ description: 'd', execute: go }});\n"),
+                Language::Typescript,
+            )
+        };
+        for decls in [
+            "function go<T>(a: T) { eval(a) }",
+            "function *go(a) { eval(a) }",
+            "const go: (a: string) => void = (a) => eval(a);",
+            "let x: string\nconst go = async (a) => { eval(a) };",
+        ] {
+            assert_eq!(ts(decls), ["eval"], "{decls}");
+        }
+        for decls in [
+            "function go(a) { eval(a) }\nconst go = (a) => a;",
+            "const s = 'function go(a) { eval(a) }';",
+        ] {
+            assert_eq!(ts(decls), Vec::<String>::new(), "{decls}");
         }
     }
 
