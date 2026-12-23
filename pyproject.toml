@@ -1,0 +1,14 @@
+# Not the package on PyPI (that is packaging/pypi/). pre-commit installs this repository
+# with pip, and action.yml reads the version below: both get the prebuilt binary from PyPI.
+# Bump the pin with every release.
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-lockfile-hook"
+version = "0"
+dependencies = ["ai-lockfile==0.1.1"]
+
+[tool.setuptools]
+py-modules = []

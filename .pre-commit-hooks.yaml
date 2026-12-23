@@ -1,0 +1,7 @@
+- id: ai-lockfile-verify
+  name: ai-lockfile verify
+  description: Check that the project still matches ai.lock
+  entry: ai-lockfile verify
+  language: python
+  pass_filenames: false
+  always_run: true

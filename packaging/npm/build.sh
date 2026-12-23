@@ -21,11 +21,13 @@ while IFS='|' read -r triple key os cpu; do
   exe="$BIN"; [ "$os" = win32 ] && exe="$BIN.exe"
   src="$ROOT/target/$triple/release/$exe"
   [ -f "$src" ] || { echo "missing $src" >&2; exit 1; }
-  d="$OUT/$NAME-$key"; mkdir -p "$d/bin"
+  # npm's spam filter rejected the name "-win32-x64", so that package is "-windows-x64".
+  pkg="$NAME-${key/win32/windows}"
+  d="$OUT/$pkg"; mkdir -p "$d/bin"
   cp "$src" "$d/bin/$exe"; chmod +x "$d/bin/$exe"
   cat > "$d/package.json" <<JSON
 {
-  "name": "$NAME-$key",
+  "name": "$pkg",
   "version": "$VERSION",
   "description": "Prebuilt $BIN binary for $key (installed by $NAME)",
   "license": "MIT OR Apache-2.0",
@@ -36,8 +38,8 @@ while IFS='|' read -r triple key os cpu; do
 }
 JSON
   cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$d/"
-  PLATFORMS_JSON+="\"$key\":\"$NAME-$key\","
-  OPTDEPS+="\"$NAME-$key\":\"$VERSION\","
+  PLATFORMS_JSON+="\"$key\":\"$pkg\","
+  OPTDEPS+="\"$pkg\":\"$VERSION\","
 done <<< "$TARGETS"
 PLATFORMS_JSON="${PLATFORMS_JSON%,}}"; OPTDEPS="${OPTDEPS%,}}"
 

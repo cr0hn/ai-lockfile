@@ -1,0 +1,50 @@
+name: ai-lockfile
+description: Check that the models, tools, MCP servers and prompts of your AI project still match ai.lock
+author: cr0hn
+
+branding:
+  icon: lock
+  color: blue
+
+inputs:
+  command:
+    description: ai-lockfile command (verify, generate, diff, audit, export, rules)
+    default: verify
+  args:
+    description: Extra flags, split on whitespace (quotes are not interpreted), e.g. "--require pinned-models"
+    default: ""
+  version:
+    description: ai-lockfile version from PyPI, or "latest". Empty means the version released with this action tag
+    default: ""
+  root:
+    description: Project directory to scan (--root)
+    default: ""
+  lockfile:
+    description: Path of the lockfile (-l). Default is ai.lock in the root
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - uses: astral-sh/setup-uv@v10.4.2
+      with:
+        enable-cache: false
+    - shell: bash
+      env:
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_ARGS: ${{ inputs.args }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_ROOT: ${{ inputs.root }}
+        INPUT_LOCKFILE: ${{ inputs.lockfile }}
+      # Inputs go through env, never into the script text, so they cannot inject shell code.
+      run: |
+        version="$INPUT_VERSION"
+        if [ -z "$version" ]; then
+          version=$(sed -n 's/.*"ai-lockfile==\([^"]*\)".*/\1/p' "$GITHUB_ACTION_PATH/pyproject.toml")
+        fi
+        [ -n "$version" ] || { echo "::error::no ai-lockfile version found" >&2; exit 2; }
+        cmd=("$INPUT_COMMAND")
+        [ -z "$INPUT_ROOT" ] || cmd+=(--root "$INPUT_ROOT")
+        [ -z "$INPUT_LOCKFILE" ] || cmd+=(-l "$INPUT_LOCKFILE")
+        read -r -d '' -a extra <<< "$INPUT_ARGS" || true
+        exec uvx "ai-lockfile@$version" "${cmd[@]}" ${extra[@]+"${extra[@]}"}

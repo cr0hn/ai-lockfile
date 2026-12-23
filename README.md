@@ -140,9 +140,8 @@ glibc or musl, Windows x86_64):
 ```console
 $ uvx ai-lockfile --version          # run without installing
 $ pipx install ai-lockfile           # or: uv tool install ai-lockfile / pip install ai-lockfile
+$ npx ai-lockfile --version          # npm; or: npm install --save-dev ai-lockfile
 ```
-
-npm (`npx ai-lockfile`): pending, the packages are uploaded but not live yet.
 
 From source, with Rust 1.88 or newer:
 
@@ -277,26 +276,42 @@ Run `ai-lockfile verify` anywhere you run your tests, like `uv lock --check` or
 `npm ci`. Exit 0 means the lock matches. Exit 1 means it changed and the
 differences are printed. Exit 2 is an error or a failed policy.
 
-A generic CI step:
+On GitHub Actions:
 
 ```yaml
-- run: cargo install --locked --git https://github.com/cr0hn/ai-lockfile --rev <commit> ai-lockfile
-- run: ai-lockfile verify --require resolved-versions
+steps:
+  - uses: actions/checkout@v7
+  - uses: cr0hn/ai-lockfile@v0
+    with:
+      args: --require resolved-versions
 ```
 
-Replace `<commit>` with the commit you pin, or use a binary you build once and
-cache. A pre-commit hook:
+| Input | Default | What it is |
+|---|---|---|
+| `command` | `verify` | ai-lockfile command to run |
+| `args` | empty | Extra flags, split on spaces (quotes are not interpreted) |
+| `version` | the one released with the action tag | A version on PyPI, or `latest` |
+| `root` | empty (`.`) | Project directory (`--root`) |
+| `lockfile` | empty (`ai.lock` in the root) | Lockfile path (`-l`) |
+
+The step fails with the exit code of the command. `@v0` follows the latest 0.x
+release; use `@v0.1.1` to stay on one version.
+
+With [pre-commit](https://pre-commit.com/):
 
 ```yaml
 repos:
-  - repo: local
+  - repo: https://github.com/cr0hn/ai-lockfile
+    rev: v0.1.1
     hooks:
-      - id: ai-lockfile
-        name: ai-lockfile verify
-        entry: ai-lockfile verify
-        language: system
-        pass_filenames: false
-        always_run: true
+      - id: ai-lockfile-verify
+        # args: [--require, resolved-versions]
+```
+
+In any other CI, run it from PyPI or npm with the version pinned:
+
+```yaml
+- run: uvx ai-lockfile@0.1.1 verify --require resolved-versions
 ```
 
 Policies, with `--require` on `verify` and `audit` (exit 2 when they fail):

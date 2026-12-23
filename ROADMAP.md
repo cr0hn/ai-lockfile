@@ -2,12 +2,6 @@
 
 Where `ai-lockfile` is going. Items are removed from here when they ship.
 
-## In progress
-
-- **npm.** The PyPI package is live. The npm packages are uploaded and waiting for approval;
-  the Windows npm package (`ai-lockfile-win32-x64`) was rejected by npm's spam filter and needs a
-  new name or a support request.
-
 ## Next
 
 - **Enforce the lock at runtime.** Today `ai.lock` is checked in the build; nothing reads it
@@ -18,7 +12,6 @@ Where `ai-lockfile` is going. Items are removed from here when they ship.
   only installs what the lockfile says.
 - **Accept one change at a time.** `generate --only model` (or a section or item) to update
   part of the lock, like `uv lock --upgrade-package`.
-- **Pre-commit hook and CI integration.** A `.pre-commit-hooks.yaml` and a ready-made CI step.
 
 ## Known limitations to remove
 
