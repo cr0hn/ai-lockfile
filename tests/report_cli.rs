@@ -175,3 +175,37 @@ fn diff_between_two_locks_as_markdown_and_sarif() {
     let assert = run(&dir, &["diff", "old.lock", "ai.lock", "--format", "sarif"]).code(0);
     valid_sarif(&assert.get_output().stdout);
 }
+
+#[test]
+fn sarif_paths_are_relative_to_the_project_when_run_from_outside() {
+    let dir = drifted();
+    let outside = tempfile::tempdir().unwrap();
+    let root = dir.path().to_str().unwrap();
+    let lock = dir.path().join("ai.lock");
+    let out = Command::cargo_bin("ai-lockfile")
+        .unwrap()
+        .current_dir(outside.path())
+        .args([
+            "verify",
+            "--root",
+            root,
+            "-l",
+            lock.to_str().unwrap(),
+            "--format",
+            "sarif",
+        ])
+        .assert()
+        .code(2)
+        .get_output()
+        .stdout
+        .clone();
+    let doc = valid_sarif(&out);
+    let results = doc["runs"][0]["results"].as_array().unwrap();
+    assert_ne!(results.len(), 0);
+    for r in results {
+        let uri = r["locations"][0]["physicalLocation"]["artifactLocation"]["uri"]
+            .as_str()
+            .unwrap();
+        assert!(!uri.starts_with('/') && !uri.contains(':'), "{uri}");
+    }
+}

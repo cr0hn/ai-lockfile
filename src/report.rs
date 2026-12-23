@@ -45,7 +45,7 @@ impl Input<'_> {
 
     fn in_lock(&self, line: Option<usize>) -> Location {
         Location {
-            file: relative(self.lock),
+            file: relative(self.lock, self.root),
             line,
         }
     }
@@ -54,7 +54,7 @@ impl Input<'_> {
     fn in_root(&self, at: Location) -> Location {
         match self.root {
             Some(root) => Location {
-                file: relative(&root.join(&at.file)),
+                file: relative(&root.join(&at.file), Some(root)),
                 line: at.line,
             },
             None => at,
@@ -68,10 +68,13 @@ impl Input<'_> {
     }
 }
 
-/// `/`-separated, without `./`, relative to the working directory when under it.
-fn relative(path: &Path) -> String {
+/// `/`-separated, without `./`, relative to the working directory when under it, else to the
+/// project root (code scanning maps paths from the repository root, never absolute ones).
+fn relative(path: &Path, root: Option<&Path>) -> String {
     let cwd = std::env::current_dir().unwrap_or_default();
     path.strip_prefix(&cwd)
+        .ok()
+        .or_else(|| root.and_then(|r| path.strip_prefix(r).ok()))
         .unwrap_or(path)
         .components()
         .filter(|c| !matches!(c, std::path::Component::CurDir))
