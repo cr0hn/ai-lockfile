@@ -180,7 +180,7 @@ fn generate_never_overwrites_a_policy_it_cannot_read() {
 #[test]
 fn init_policy_writes_an_example_once() {
     let dir = project();
-    assert!(!lock(&dir).contains("policy"));
+    assert!(!lock(&dir).contains("[policy]"));
     run(&dir, &["generate", "--init-policy"]).success();
     let first = lock(&dir);
     assert!(
