@@ -35,6 +35,13 @@ Detection:
 - **Generic MCP names.** Some MCP servers declared in code still get a generic name (`server`)
   when there is no literal name, URL or package to use.
 
+Tool capabilities:
+- **Only the same file.** Capabilities are found in the tool body and in functions defined in
+  the same file. A tool that runs code through a helper imported from another module (for
+  example `ResourceLimiter.execute` from `.security`) gets no `exec`, so `denied-capabilities`
+  does not catch it. Indirections such as `promisify(exec)` or `getattr(os, "system")` are not
+  followed either.
+
 Config files:
 - **Global settings of LiteLLM.** `litellm_settings` and `router_settings` (`drop_params`,
   `request_timeout`, retries) are not recorded.
