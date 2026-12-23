@@ -3,7 +3,8 @@
 //! prompts, skills) and records it in `ai.lock`, a lockfile that a build can verify.
 //!
 //! Pipeline: [`rules`] (embedded regex rules) -> [`scan`] (reads files, never runs them)
-//! -> [`lock`] (canonical TOML) -> [`diff`] / [`audit`] / [`policy`] / [`cyclonedx`].
+//! -> [`lock`] (canonical TOML) -> [`diff`] / [`audit`] / [`policy`] / [`cyclonedx`]
+//! / [`report`]. [`osv`] is the only module that uses the network, and only when asked.
 
 pub mod audit;
 mod config;
@@ -13,8 +14,10 @@ pub mod error;
 pub mod hash;
 pub mod lexer;
 pub mod lock;
+pub mod osv;
 pub mod packages;
 pub mod policy;
+pub mod report;
 pub mod rules;
 pub mod scan;
 

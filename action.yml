@@ -22,6 +22,15 @@ inputs:
   lockfile:
     description: Path of the lockfile (-l). Default is ai.lock in the root
     default: ""
+  sarif:
+    description: >-
+      "true" also writes ai-lockfile.sarif (verify and diff only). Upload it in a later step with
+      "if: always()" and github/codeql-action/upload-sarif (sarif_file: ai-lockfile.sarif), in a job
+      with the security-events: write permission
+    default: "false"
+  summary:
+    description: '"true" appends the markdown report to the job summary (verify and diff only)'
+    default: "false"
 
 runs:
   using: composite
@@ -36,6 +45,8 @@ runs:
         INPUT_VERSION: ${{ inputs.version }}
         INPUT_ROOT: ${{ inputs.root }}
         INPUT_LOCKFILE: ${{ inputs.lockfile }}
+        INPUT_SARIF: ${{ inputs.sarif }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
       # Inputs go through env, never into the script text, so they cannot inject shell code.
       run: |
         version="$INPUT_VERSION"
@@ -47,4 +58,24 @@ runs:
         [ -z "$INPUT_ROOT" ] || cmd+=(--root "$INPUT_ROOT")
         [ -z "$INPUT_LOCKFILE" ] || cmd+=(-l "$INPUT_LOCKFILE")
         read -r -d '' -a extra <<< "$INPUT_ARGS" || true
-        exec uvx "ai-lockfile@$version" "${cmd[@]}" ${extra[@]+"${extra[@]}"}
+        run=(uvx "ai-lockfile@$version" "${cmd[@]}" ${extra[@]+"${extra[@]}"})
+        status=0
+        "${run[@]}" || status=$?
+        # Each extra report is one more run: the CLI writes one format at a time.
+        if [ "$INPUT_SARIF" = true ]; then
+          rm -f ai-lockfile.sarif
+          "${run[@]}" --format sarif -o ai-lockfile.sarif > /dev/null 2>&1 || true
+          [ -f ai-lockfile.sarif ] || { echo "::error::could not write ai-lockfile.sarif" >&2; status=2; }
+        fi
+        if [ "$INPUT_SUMMARY" = true ]; then
+          md="$(mktemp)"
+          "${run[@]}" --format markdown -o "$md" > /dev/null 2>&1 || true
+          if [ -s "$md" ]; then
+            cat "$md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "::error::could not write the job summary" >&2
+            status=2
+          fi
+          rm -f "$md"
+        fi
+        exit "$status"

@@ -130,6 +130,7 @@ pub fn check(lock: &Lock, required: &[Requirement]) -> Vec<String> {
 
 /// A failed requirement and, when known, the file and the text to look for in it.
 pub(crate) struct Gap {
+    pub rule: &'static str,
     pub message: String,
     pub at: Option<(String, String)>,
 }
@@ -137,7 +138,11 @@ pub(crate) struct Gap {
 pub(crate) fn gaps(lock: &Lock, required: &[Requirement]) -> Vec<Gap> {
     let a = audit(lock);
     let mut out = Vec::new();
-    let plain = |message: String| Gap { message, at: None };
+    let plain = |rule, message: String| Gap {
+        rule,
+        message,
+        at: None,
+    };
     for r in required {
         match r {
             Requirement::PinnedModels => {
@@ -147,6 +152,7 @@ pub(crate) fn gaps(lock: &Lock, required: &[Requirement]) -> Vec<Gap> {
                     .filter(|m| m.status != ModelStatus::Pinned)
                 {
                     out.push(Gap {
+                        rule: "pinned-models",
                         message: format!("model not pinned: {} {}", m.provider, m.id),
                         at: m.files.first().map(|f| {
                             let needle = m.id.strip_prefix("env:").unwrap_or(&m.id);
@@ -157,19 +163,23 @@ pub(crate) fn gaps(lock: &Lock, required: &[Requirement]) -> Vec<Gap> {
             }
             Requirement::PinnedMcp => {
                 for m in &a.unpinned_mcp {
-                    out.push(plain(format!("MCP server without pinned version: {m}")));
+                    out.push(plain(
+                        "pinned-mcp",
+                        format!("MCP server without pinned version: {m}"),
+                    ));
                 }
             }
             Requirement::ResolvedVersions => {
                 for c in &a.unresolved_components {
-                    out.push(plain(format!(
-                        "component without a version in any lockfile: {c}"
-                    )));
+                    out.push(plain(
+                        "resolved-versions",
+                        format!("component without a version in any lockfile: {c}"),
+                    ));
                 }
             }
             Requirement::Guardrails => {
                 if a.guardrails.is_empty() {
-                    out.push(plain("no guardrail detected".to_owned()));
+                    out.push(plain("guardrails", "no guardrail detected".to_owned()));
                 }
             }
         }

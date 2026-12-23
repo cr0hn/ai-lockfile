@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use ai_lockfile::audit::{self, Requirement};
-use ai_lockfile::diff::{self, Report};
+use ai_lockfile::diff;
 use ai_lockfile::lock::{DEFAULT_LOCK_PATH, write_atomic};
 use ai_lockfile::rules::Ecosystem;
-use ai_lockfile::{Lock, Result, RuleSet, cyclonedx, policy, scan};
+use ai_lockfile::{Lock, Result, RuleSet, cyclonedx, osv, policy, report, scan};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Lockfile for the AI and agent side of a project: frameworks, provider SDKs, models,
@@ -17,7 +17,8 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 /// Python and TypeScript code without running it.
 ///
 /// Exit codes: 0 = success / matches, 1 = the project differs from ai.lock (verify),
-/// 2 = error, invalid lock, or a --require / [policy] rule failed.
+/// 2 = error, invalid lock, a --require / [policy] rule failed, or --online found a
+/// vulnerability (verify) or could not reach OSV.
 #[derive(Parser)]
 #[command(version, about, long_about)]
 struct Cli {
@@ -44,7 +45,9 @@ enum Command {
         #[command(flatten)]
         require: Require,
         #[command(flatten)]
-        format: Format,
+        report: Output,
+        #[command(flatten)]
+        online: Online,
     },
     /// Show differences: ai.lock vs the project, or between two lockfiles.
     #[command(override_usage = "ai-lockfile diff [OPTIONS] [OLD NEW]")]
@@ -56,7 +59,7 @@ enum Command {
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
-        format: Format,
+        report: Output,
     },
     /// Summarize what ai.lock pins and what it cannot.
     Audit {
@@ -65,7 +68,9 @@ enum Command {
         #[command(flatten)]
         require: Require,
         #[command(flatten)]
-        format: Format,
+        format: AuditFormat,
+        #[command(flatten)]
+        online: Online,
     },
     /// Export ai.lock as a CycloneDX 1.6 BOM (JSON).
     Export {
@@ -144,7 +149,27 @@ impl Require {
 }
 
 #[derive(Args)]
-struct Format {
+struct Output {
+    /// Report format.
+    #[arg(long, value_enum, default_value_t = ReportFormat::Text)]
+    format: ReportFormat,
+    /// Write the report to FILE instead of standard output; the exit code is the same.
+    #[arg(short, long, value_name = "FILE")]
+    output: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum ReportFormat {
+    Text,
+    Json,
+    /// Summary for a pull request comment or $GITHUB_STEP_SUMMARY.
+    Markdown,
+    /// SARIF 2.1.0, for GitHub Code Scanning.
+    Sarif,
+}
+
+#[derive(Args)]
+struct AuditFormat {
     /// Output format.
     #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
     format: OutputFormat,
@@ -154,6 +179,14 @@ struct Format {
 enum OutputFormat {
     Text,
     Json,
+}
+
+#[derive(Args)]
+struct Online {
+    /// Check known vulnerabilities at api.osv.dev (network). Sends only the ecosystem, name and
+    /// version of packages from public registries.
+    #[arg(long)]
+    online: bool,
 }
 
 /// Writes to stdout. A closed pipe (`ai-lockfile audit | head`) is not an error:
@@ -190,34 +223,150 @@ fn current(root: &Path, rules: &RuleSet, committed: &Lock) -> Result<Lock> {
     Ok(lock)
 }
 
-/// Prints failed rules (`--require` and `[policy]`) and returns whether any failed.
-fn failed(
-    lock_path: &Path,
-    root: &Path,
-    now: &Lock,
-    require: &Require,
-    changes: Option<&Report>,
-) -> Result<bool> {
-    let loaded = policy::load(lock_path)?;
-    let gaps = policy::evaluate(
-        loaded.as_ref().map(|(p, b)| (p, b)),
-        &require.requirements(),
-        now,
-        changes,
-        root,
-        &lock_path.display().to_string(),
-    );
-    for g in &gaps {
-        eprintln!("policy failed: {g}");
+/// Prints failed rules (`--require` and `[policy]`) on stderr.
+fn print_violations(violations: &[policy::Violation]) {
+    for v in violations {
+        eprintln!("policy failed: {v}");
     }
-    Ok(!gaps.is_empty())
 }
 
-fn report(r: &Report, format: OutputFormat) {
+/// The report in the requested format. `text_end` closes the text one (matches or not).
+fn render(input: &report::Input, format: ReportFormat, text_end: &str) -> String {
     match format {
-        OutputFormat::Text => out(&diff::render(r)),
-        OutputFormat::Json => out(&json(r)),
+        ReportFormat::Text => {
+            let mut s = diff::render(input.diff);
+            s.push_str(text_end);
+            if let Some(o) = input.osv {
+                s.push_str(&osv::render(o));
+            }
+            s
+        }
+        ReportFormat::Json => {
+            let mut v = serde_json::to_value(input.diff).expect("output serializes");
+            if let Some(o) = input.osv {
+                v["osv"] = serde_json::to_value(o).expect("output serializes");
+            }
+            json(&v)
+        }
+        ReportFormat::Markdown => report::markdown(input),
+        ReportFormat::Sarif => json(&report::sarif(input)),
     }
+}
+
+fn emit(s: &str, output: Option<&Path>) -> Result<()> {
+    match output {
+        Some(path) => {
+            write_atomic(path, s.as_bytes())?;
+        }
+        None => out(s),
+    }
+    Ok(())
+}
+
+fn verify(
+    rules: &RuleSet,
+    target: &Target,
+    require: &Require,
+    output: &Output,
+    online: bool,
+) -> Result<ExitCode> {
+    let path = target.lock_path();
+    let committed = Lock::read(&path)?;
+    let now = current(&target.root, rules, &committed)?;
+    // Fail on an invalid policy before printing anything.
+    let loaded = policy::load(&path)?;
+    let mode = loaded.as_ref().map(|(p, _)| p.osv).unwrap_or_default();
+    let r = diff::compare(&committed, &now);
+    let found = osv::run(online, mode, &now, &target.root, osv::Http::from_env)?;
+    let violations = policy::evaluate(
+        loaded.as_ref().map(|(p, b)| (p, b)),
+        &require.requirements(),
+        &now,
+        Some(&r),
+        &target.root,
+        &path.display().to_string(),
+    );
+    let matches = r.changes.is_empty() && !r.rules_changed;
+    let end = if matches {
+        format!("{} matches the project\n", path.display())
+    } else {
+        format!(
+            "\n{} does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.\n",
+            path.display()
+        )
+    };
+    let input = report::Input {
+        diff: &r,
+        violations: &violations,
+        osv: found.as_ref(),
+        lock: &path,
+        root: Some(&target.root),
+    };
+    emit(
+        &render(&input, output.format, &end),
+        output.output.as_deref(),
+    )?;
+    print_violations(&violations);
+    let vulnerable =
+        (online || mode == osv::Mode::Fail) && found.is_some_and(|o| !o.vulnerabilities.is_empty());
+    Ok(if vulnerable || !violations.is_empty() {
+        ExitCode::from(2)
+    } else if matches {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::from(1)
+    })
+}
+
+fn audit_lock(
+    rules: &RuleSet,
+    target: &Target,
+    require: &Require,
+    format: OutputFormat,
+    online: bool,
+) -> Result<ExitCode> {
+    let path = target.lock_path();
+    let lock = Lock::read(&path)?;
+    // A [policy] is about the project as it is now; without one, only the lock is read.
+    let loaded = policy::load(&path)?;
+    let now = match loaded {
+        Some(_) => current(&target.root, rules, &lock)?,
+        None => lock.clone(),
+    };
+    let mode = loaded.as_ref().map(|(p, _)| p.osv).unwrap_or_default();
+    let found = osv::run(online, mode, &now, &target.root, osv::Http::from_env)?;
+    let a = audit::audit(&lock);
+    match format {
+        OutputFormat::Text => {
+            out(&audit::render(&a));
+            if let Some(o) = &found {
+                out(&osv::render(o));
+            }
+        }
+        OutputFormat::Json => {
+            let mut v = serde_json::to_value(&a).expect("output serializes");
+            if let Some(o) = &found {
+                v["osv"] = serde_json::to_value(o).expect("output serializes");
+            }
+            out(&json(&v));
+        }
+    }
+    let violations = policy::evaluate(
+        loaded.as_ref().map(|(p, b)| (p, b)),
+        &require.requirements(),
+        &now,
+        None,
+        &target.root,
+        &path.display().to_string(),
+    );
+    print_violations(&violations);
+    let vulnerable =
+        mode == osv::Mode::Fail && found.is_some_and(|o| !o.vulnerabilities.is_empty());
+    Ok(if vulnerable || !violations.is_empty() {
+        ExitCode::from(2)
+    } else {
+        ExitCode::SUCCESS
+    })
 }
 
 fn run(command: Command) -> Result<ExitCode> {
@@ -266,75 +415,47 @@ fn run(command: Command) -> Result<ExitCode> {
         Command::Verify {
             target,
             require,
-            format,
-        } => {
-            let path = target.lock_path();
-            let committed = Lock::read(&path)?;
-            let now = current(&target.root, &rules, &committed)?;
-            // Fail on an invalid policy before printing anything.
-            policy::load(&path)?;
-            let r = diff::compare(&committed, &now);
-            report(&r, format.format);
-            let text = format.format == OutputFormat::Text;
-            let matches = r.changes.is_empty() && !r.rules_changed;
-            if matches {
-                if text {
-                    out(&format!("{} matches the project\n", path.display()));
-                }
-            } else if text {
-                out(&format!(
-                    "\n{} does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.\n",
-                    path.display()
-                ));
-            }
-            if failed(&path, &target.root, &now, &require, Some(&r))? {
-                Ok(ExitCode::from(2))
-            } else if matches {
-                Ok(ExitCode::SUCCESS)
-            } else {
-                Ok(ExitCode::from(1))
-            }
-        }
+            report,
+            online,
+        } => verify(&rules, &target, &require, &report, online.online),
         Command::Diff {
             locks,
             target,
-            format,
+            report: output,
         } => {
-            let r = if let [old, new] = locks.as_slice() {
-                diff::compare(&Lock::read(old)?, &Lock::read(new)?)
+            let (path, root, r) = if let [old, new] = locks.as_slice() {
+                let r = diff::compare(&Lock::read(old)?, &Lock::read(new)?);
+                (new.clone(), None, r)
             } else {
-                let committed = Lock::read(&target.lock_path())?;
-                diff::compare(&committed, &current(&target.root, &rules, &committed)?)
+                let path = target.lock_path();
+                let committed = Lock::read(&path)?;
+                let r = diff::compare(&committed, &current(&target.root, &rules, &committed)?);
+                (path, Some(target.root.as_path()), r)
             };
-            report(&r, format.format);
-            if format.format == OutputFormat::Text && r.changes.is_empty() && !r.rules_changed {
-                out("no differences\n");
-            }
+            let end = if r.changes.is_empty() && !r.rules_changed {
+                "no differences\n"
+            } else {
+                ""
+            };
+            let input = report::Input {
+                diff: &r,
+                violations: &[],
+                osv: None,
+                lock: &path,
+                root,
+            };
+            emit(
+                &render(&input, output.format, end),
+                output.output.as_deref(),
+            )?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Audit {
             target,
             require,
             format,
-        } => {
-            let path = target.lock_path();
-            let lock = Lock::read(&path)?;
-            // A [policy] is about the project as it is now; without one, only the lock is read.
-            let now = match policy::load(&path)? {
-                Some(_) => current(&target.root, &rules, &lock)?,
-                None => lock.clone(),
-            };
-            let a = audit::audit(&lock);
-            match format.format {
-                OutputFormat::Text => out(&audit::render(&a)),
-                OutputFormat::Json => out(&json(&a)),
-            }
-            Ok(if failed(&path, &target.root, &now, &require, None)? {
-                ExitCode::from(2)
-            } else {
-                ExitCode::SUCCESS
-            })
-        }
+            online,
+        } => audit_lock(&rules, &target, &require, format.format, online.online),
         Command::Export { target, output } => {
             let lock = Lock::read(&target.lock_path())?;
             let bom = json(&cyclonedx::export(&lock));

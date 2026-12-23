@@ -133,6 +133,7 @@ anywhere else in the file are lost on `generate`.
 | `denied-capabilities` | a tool with one of these [capabilities](#tool-capabilities) |
 | `allowed-mcp` | an MCP server name matching none of the globs |
 | `max-risk` | `verify` only: a change above `low`, `medium` or `high` (see [Risk levels](#risk-levels)) |
+| `osv` | `off` (default), `warn` or `fail`: query OSV in `verify` and `audit`; `fail` exits with 2 on a known vulnerability (see [OSV](#osv)) |
 
 All keys are optional; an empty `allowed-*` list allows nothing. `verify` and `audit` check
 the rules against the project as scanned now (without a policy, `audit` reads only the lock),
@@ -159,6 +160,34 @@ informative: exit codes only depend on it through `max-risk`.
 | medium | prompt, instruction, skill, subagent or command file change |
 | medium | other guardrail or guardrail config change |
 | low | settings, env names, framework and SDK versions, other file hashes, removed model, added guardrail |
+
+## Reports
+
+`verify` and `diff` take `--format text|json|markdown|sarif` and `-o FILE`; the exit code is the
+same for all. Markdown and SARIF files are relative to the working directory.
+
+SARIF 2.1.0, one result per message:
+
+| `ruleId` | Level |
+|---|---|
+| `ai-lockfile/<section>-<added\|removed\|changed>` | by risk: high `error`, medium `warning`, low `note` |
+| `ai-lockfile/tool-capability-<name>` (a tool gains a capability) | by risk |
+| `ai-lockfile/policy-<rule>`: `pinned-models`, `pinned-mcp`, `resolved-versions`, `guardrails`, `allowed-provider`, `allowed-model`, `denied-model`, `denied-capability`, `allowed-mcp`, `max-risk` | `error` |
+| `ai-lockfile/osv-vulnerability` | `error` |
+| `ai-lockfile/rules-changed` | `warning` |
+
+A removed item, `max-risk` and `rules-changed` point at the lockfile. A line is given when the
+item's text is found in its file; `diff OLD NEW` gives no source lines.
+
+## OSV
+
+Runs with `--online` or `osv = "warn"|"fail"`, never otherwise (`diff` and `generate` never).
+`POST https://api.osv.dev/v1/querybatch` with ecosystem, name and version, then
+`GET /v1/vulns/{id}` for each advisory returned. 10 second timeout per request; any error exits
+with 2. `verify --online` exits with 2 on any vulnerability, also with `osv = "warn"`;
+`audit --online` only reports unless `osv = "fail"`. Which packages are sent: see the README.
+JSON output gets an `osv` object (`checked`, `vulnerabilities`, `not_checked`).
+`AI_LOCKFILE_OSV_URL` replaces the API address and exists for tests only.
 
 ## AI config files
 

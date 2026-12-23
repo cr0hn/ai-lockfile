@@ -95,6 +95,56 @@ pub struct Change {
     pub message: String,
     /// Risk of the whole item.
     pub risk: Risk,
+    /// `<section>-<added|removed|changed>`, or `tool-capability-<name>` when a tool gains one.
+    #[serde(skip)]
+    pub rule: String,
+    /// File of the item in the new lock; `None` when it was removed.
+    #[serde(skip)]
+    pub file: Option<String>,
+    /// Texts that find the item's line in `file`.
+    #[serde(skip)]
+    pub needles: Vec<String>,
+}
+
+/// Where an item lives: its file and what to look for in it.
+fn whereabouts(section: &str, item: &Map<String, Value>) -> (Option<String>, Vec<String>) {
+    let first = |f: &str| item.get(f)?.as_array()?.first().map(label);
+    let file = match section {
+        "tool" | "mcp" | "prompt" => item.get("file").map(label),
+        "file" => item.get("path").map(label),
+        "component" => first("used-in").or_else(|| first("manifests")),
+        _ => first("files"),
+    };
+    let name = text(item, "name");
+    let needles = match section {
+        "tool" => vec![format!("def {name}"), name.to_owned()],
+        "model" => vec![text(item, "id").trim_start_matches("env:").to_owned()],
+        "guardrail" => vec![text(item, "identifier").to_owned()],
+        "mcp" | "setting" | "env" => vec![name.to_owned()],
+        _ => vec![],
+    };
+    (file, needles)
+}
+
+/// The rule id of one message of an item; `gained` are the capabilities it did not have.
+fn rule_id(section: &str, kind: ChangeKind, message: &str, gained: &BTreeSet<String>) -> String {
+    let about_capabilities = kind == ChangeKind::Added || message.starts_with("capabilities:");
+    if section == "tool"
+        && about_capabilities
+        && let Some(c) = DANGEROUS
+            .iter()
+            .copied()
+            .find(|c| gained.contains(*c))
+            .or_else(|| gained.first().map(String::as_str))
+    {
+        return format!("tool-capability-{c}");
+    }
+    let kind = match kind {
+        ChangeKind::Added => "added",
+        ChangeKind::Removed => "removed",
+        ChangeKind::Changed => "changed",
+    };
+    format!("{section}-{kind}")
 }
 
 /// Result of a comparison.
@@ -172,8 +222,20 @@ pub fn compare(old: &Lock, new: &Lock) -> Report {
                 .filter_map(|e| RISKS.iter().find(|(n, _)| n == e).map(|(_, r)| *r))
                 .max()
                 .unwrap_or(Risk::Medium);
+            let (file, needles) = b
+                .get(k)
+                .and_then(|v| v.first())
+                .map_or_else(Default::default, |i| whereabouts(section, i));
+            let had = set(&slice(a.get(k)), "capabilities");
+            let gained: BTreeSet<String> = set(&slice(b.get(k)), "capabilities")
+                .difference(&had)
+                .cloned()
+                .collect();
             let push = |report: &mut Report, kind, message: String| {
                 report.changes.push(Change {
+                    rule: rule_id(section, kind, &message, &gained),
+                    file: file.clone(),
+                    needles: needles.clone(),
                     section: (*section).to_owned(),
                     item: k.clone(),
                     kind,

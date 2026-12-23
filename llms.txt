@@ -5,15 +5,16 @@
 ## Commands
 
 - `ai-lockfile generate [--root DIR] [-l FILE] [--include-tests|--exclude-tests]`: scan and write `ai.lock`. Test code (directories such as `test`/`tests`/`__tests__`/`fixtures`/`e2e`/`spec`, files such as `test_*.py`, `*_test.py`, `conftest.py`, `*.test.*`, `*.spec.*`; full list in docs/format.md) is skipped unless `--include-tests`; the choice is recorded in `ai.lock` (`include-tests = true`), kept by later `generate` runs unless `--exclude-tests`, and `verify` and `diff` read it from the lock.
-- `ai-lockfile verify [--require POLICIES] [--format text|json]`: exit 0 match, 1 differences (printed), 2 error or failed policy. Never writes.
-- `ai-lockfile diff [--format text|json]` (lock vs project) or `ai-lockfile diff OLD NEW` (two lockfiles, does not scan the project). Exit 0 even when there are differences.
-- `ai-lockfile audit [--require POLICIES] [--format text|json]`: pinned vs alias vs dynamic models, unpinned MCP servers, components without locked versions, guardrails.
+- `ai-lockfile verify [--require POLICIES] [--format text|json|markdown|sarif] [-o FILE] [--online]`: exit 0 match, 1 differences (printed), 2 error, failed policy, or vulnerability found with `--online`. Never writes the lock.
+- `ai-lockfile diff [--format text|json|markdown|sarif] [-o FILE]` (lock vs project) or `ai-lockfile diff OLD NEW` (two lockfiles, does not scan the project). Exit 0 even when there are differences.
+- `ai-lockfile audit [--require POLICIES] [--format text|json] [--online]`: pinned vs alias vs dynamic models, unpinned MCP servers, components without locked versions, guardrails.
 - `ai-lockfile export [-o FILE]`: CycloneDX 1.6 JSON.
 - `ai-lockfile rules`: frameworks, SDKs, model families and guardrails this build detects.
 - All commands except `rules` take `--root DIR` (default `.`) and `-l FILE` (default `ai.lock` in the root).
 - Install: `uvx ai-lockfile` or `pipx install ai-lockfile` (PyPI, prebuilt binaries for macOS, Linux and Windows), or with Rust: `cargo install --locked --git https://github.com/cr0hn/ai-lockfile ai-lockfile`. Also on npm: `npx ai-lockfile`.
-- In a build: GitHub Action `uses: cr0hn/ai-lockfile@v0` (inputs `command`, `args`, `version`, `root`, `lockfile`), or the pre-commit hook `ai-lockfile-verify` from `https://github.com/cr0hn/ai-lockfile` (`rev: v0.1.1`).
+- In a build: GitHub Action `uses: cr0hn/ai-lockfile@v0` (inputs `command`, `args`, `version`, `root`, `lockfile`, `sarif`, `summary`), or the pre-commit hook `ai-lockfile-verify` from `https://github.com/cr0hn/ai-lockfile` (`rev: v0.1.1`).
 - Policies: `pinned-models`, `pinned-mcp`, `resolved-versions`, `guardrails`.
+- Known vulnerabilities: `--online` or `[policy] osv = "warn"|"fail"` queries api.osv.dev, sending only ecosystem, name and version of public-registry packages (then advisory ids). Network errors exit 2. No network otherwise.
 
 ## Purpose
 

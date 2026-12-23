@@ -25,7 +25,8 @@ const EXAMPLE: &str = r#"[policy]
 # denied-models = ["*-latest"]
 # denied-capabilities = ["exec", "eval"]
 # allowed-mcp = ["github", "internal-*"]
-# max-risk = "medium""#;
+# max-risk = "medium"
+# osv = "fail"  # off (default), warn or fail; warn and fail query api.osv.dev"#;
 
 /// The rules; every key is optional.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -48,6 +49,46 @@ pub struct Policy {
     pub allowed_mcp: Option<Vec<String>>,
     /// Highest risk a change may have for `verify` to not fail with exit code 2.
     pub max_risk: Option<Risk>,
+    /// Known vulnerabilities (OSV, needs network): `off`, `warn` or `fail`.
+    #[serde(default)]
+    pub osv: crate::osv::Mode,
+}
+
+/// A place in the project (path relative to the root) or in the lockfile.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    /// File.
+    pub file: String,
+    /// 1-based line, when known.
+    pub line: Option<usize>,
+}
+
+impl std::fmt::Display for Location {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.line {
+            Some(l) => write!(f, "{}:{l}", self.file),
+            None => f.write_str(&self.file),
+        }
+    }
+}
+
+/// One failed rule. `Display` is the line printed after `policy failed:`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Violation {
+    /// Stable id (`denied-model`, `pinned-mcp`...).
+    pub rule: &'static str,
+    /// Full explanation, with `file:line` where known.
+    pub message: String,
+    /// Where in the project it was found.
+    pub source: Option<Location>,
+    /// Line of the `[policy]` key, for rules written in the lockfile.
+    pub policy_line: Option<usize>,
+}
+
+impl std::fmt::Display for Violation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
 
 /// The `[policy]` text of a lockfile, with its comments.
@@ -71,14 +112,14 @@ impl Block {
         }
     }
 
-    /// `file:line` of a key, or of the table when the key is not found.
-    fn at(&self, origin: &str, key: &str) -> String {
+    /// Line of a key, or of the table when the key is not found.
+    fn line_of(&self, key: &str) -> usize {
         let n = self
             .text
             .lines()
             .position(|l| l.trim_start().starts_with(key))
             .unwrap_or(0);
-        format!("{origin}:{}", self.line + n)
+        self.line + n
     }
 }
 
@@ -218,14 +259,17 @@ fn matches(patterns: &[String], value: &str) -> bool {
     })
 }
 
-/// `file:line` of the first line containing one of `needles`, else just `file`.
-pub(crate) fn locate(root: &Path, file: &str, needles: &[String]) -> String {
+/// The first line of `file` containing one of `needles`; only the file when there is none.
+pub(crate) fn locate(root: &Path, file: &str, needles: &[String]) -> Location {
     let text = std::fs::read_to_string(root.join(file)).unwrap_or_default();
-    needles
-        .iter()
-        .filter(|n| !n.is_empty())
-        .find_map(|n| text.lines().position(|l| l.contains(n.as_str())))
-        .map_or_else(|| file.to_owned(), |i| format!("{file}:{}", i + 1))
+    Location {
+        file: file.to_owned(),
+        line: needles
+            .iter()
+            .filter(|n| !n.is_empty())
+            .find_map(|n| text.lines().position(|l| l.contains(n.as_str())))
+            .map(|i| i + 1),
+    }
 }
 
 impl Policy {
@@ -266,52 +310,76 @@ pub fn evaluate(
     changes: Option<&Report>,
     root: &Path,
     origin: &str,
-) -> Vec<String> {
+) -> Vec<Violation> {
     let mut all: BTreeSet<Requirement> = required.iter().copied().collect();
     if let Some((p, _)) = policy {
         all.extend(&p.require);
     }
-    let mut out: Vec<String> = audit::gaps(lock, &all.into_iter().collect::<Vec<_>>())
+    let mut out: Vec<Violation> = audit::gaps(lock, &all.into_iter().collect::<Vec<_>>())
         .into_iter()
-        .map(|g| match g.at {
-            Some((file, needle)) => {
-                format!("{} [{}]", g.message, locate(root, &file, &[needle]))
+        .map(|g| {
+            let source = g.at.map(|(file, needle)| locate(root, &file, &[needle]));
+            Violation {
+                rule: g.rule,
+                message: source
+                    .as_ref()
+                    .map_or_else(|| g.message.clone(), |at| format!("{} [{at}]", g.message)),
+                source,
+                policy_line: None,
             }
-            None => g.message,
         })
         .collect();
     let Some((p, block)) = policy else {
         return out;
     };
-    let mut fail = |key: &str, what: String| {
-        out.push(format!("{}: {key}: {what}", block.at(origin, key)));
+    let mut fail = |rule, key: &str, what: String, source: Option<Location>| {
+        let line = block.line_of(key);
+        let at = source
+            .as_ref()
+            .map_or_else(String::new, |at| format!(" [{at}]"));
+        out.push(Violation {
+            rule,
+            message: format!("{origin}:{line}: {key}: {what}{at}"),
+            source,
+            policy_line: Some(line),
+        });
     };
     if let Some(allowed) = &p.allowed_providers {
         for (provider, at) in providers(lock, root) {
             if !allowed.contains(&provider) {
                 fail(
+                    "allowed-provider",
                     "allowed-providers",
-                    format!("provider {provider} is not allowed [{at}]"),
+                    format!("provider {provider} is not allowed"),
+                    Some(at),
                 );
             }
         }
     }
     for m in &lock.models {
         let needle = m.id.strip_prefix("env:").unwrap_or(&m.id).to_owned();
-        let at = m.files.first().map_or_else(String::new, |f| {
-            locate(root, f, std::slice::from_ref(&needle))
-        });
+        let at = m
+            .files
+            .first()
+            .map(|f| locate(root, f, std::slice::from_ref(&needle)));
         if p.allowed_models
             .as_ref()
             .is_some_and(|a| !matches(a, &m.id))
         {
             fail(
+                "allowed-model",
                 "allowed-models",
-                format!("model {} is not allowed [{at}]", m.id),
+                format!("model {} is not allowed", m.id),
+                at.clone(),
             );
         }
         if matches(&p.denied_models, &m.id) {
-            fail("denied-models", format!("model {} is denied [{at}]", m.id));
+            fail(
+                "denied-model",
+                "denied-models",
+                format!("model {} is denied", m.id),
+                at,
+            );
         }
     }
     for t in &lock.tools {
@@ -319,8 +387,10 @@ pub fn evaluate(
             if p.denied_capabilities.contains(c) {
                 let at = locate(root, &t.file, &[format!("def {}", t.name), t.name.clone()]);
                 fail(
+                    "denied-capability",
                     "denied-capabilities",
-                    format!("tool {} has `{c}` [{at}]", t.name),
+                    format!("tool {} has `{c}`", t.name),
+                    Some(at),
                 );
             }
         }
@@ -330,7 +400,9 @@ pub fn evaluate(
             let at = locate(root, &m.file, std::slice::from_ref(&m.name));
             fail(
                 "allowed-mcp",
-                format!("MCP server {} is not allowed [{at}]", m.name),
+                "allowed-mcp",
+                format!("MCP server {} is not allowed", m.name),
+                Some(at),
             );
         }
     }
@@ -344,7 +416,9 @@ pub fn evaluate(
         for (risk, section, item) in above {
             fail(
                 "max-risk",
+                "max-risk",
                 format!("{risk} risk change above {max}: {section} {item}"),
+                None,
             );
         }
     }
@@ -352,7 +426,7 @@ pub fn evaluate(
 }
 
 /// Every provider the project shows, with where it was first seen.
-fn providers(lock: &Lock, root: &Path) -> BTreeMap<String, String> {
+fn providers(lock: &Lock, root: &Path) -> BTreeMap<String, Location> {
     let mut seen = BTreeMap::new();
     let mut add = |provider: Option<&str>, file: Option<&String>, needle: &str| {
         if let (Some(p), Some(f)) = (provider.filter(|p| *p != "unknown"), file) {
@@ -428,6 +502,9 @@ mod tests {
             Path::new("/nonexistent"),
             "ai.lock",
         )
+        .iter()
+        .map(ToString::to_string)
+        .collect()
     }
 
     #[test]

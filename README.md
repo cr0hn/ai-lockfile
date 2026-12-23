@@ -65,8 +65,9 @@ files (LiteLLM, CrewAI, promptfoo, Continue and others), and writes `ai.lock`, a
 deterministic TOML file. You commit it. In every build, `ai-lockfile verify`
 checks the project against it.
 
-It is a single Rust binary. It needs no network, no account and no LLM, it never
-runs the code it scans, and it never stores secret values.
+It is a single Rust binary. It needs no account and no LLM, it never runs the code
+it scans, and it never stores secret values. It uses no network unless you ask for
+the [vulnerability check](#known-vulnerabilities-osv).
 
 ## The workflow
 
@@ -270,7 +271,8 @@ Remote MCP servers (URL recorded, served tools not verified): 1
 | `ai-lockfile rules` | What this build detects. |
 
 Common options: `--root DIR` (project to scan, default `.`), `-l FILE` (lockfile,
-default `ai.lock` in the root), `--format text|json` (`verify`, `diff`, `audit`),
+default `ai.lock` in the root), `--format text|json` (`verify`, `diff`, `audit`; `verify`
+and `diff` also take `markdown|sarif` and `-o FILE`), `--online` (`verify`, `audit`),
 `--include-tests` / `--exclude-tests` (`generate` only). Test code is skipped by
 default; the choice is recorded in `ai.lock` as `include-tests = true`, kept by
 later `generate` runs, and read by `verify` and `diff`.
@@ -298,6 +300,8 @@ steps:
 | `version` | the one released with the action tag | A version on PyPI, or `latest` |
 | `root` | empty (`.`) | Project directory (`--root`) |
 | `lockfile` | empty (`ai.lock` in the root) | Lockfile path (`-l`) |
+| `sarif` | `false` | `true` also writes `ai-lockfile.sarif` (`verify`, `diff`) |
+| `summary` | `false` | `true` appends the markdown report to the job summary (`verify`, `diff`) |
 
 The step fails with the exit code of the command. `@v0` follows the latest 0.x
 release; use `@v0.1.1` to stay on one version.
@@ -327,6 +331,87 @@ Policies, with `--require` on `verify` and `audit` (exit 2 when they fail):
 | `pinned-mcp` | an MCP server is launched from a package without a fixed version |
 | `resolved-versions` | a framework or SDK has no exact version in any lockfile |
 | `guardrails` | no guardrail is detected |
+
+### Reports for pull requests
+
+`verify` and `diff` take `--format markdown` (for a pull request comment or
+`$GITHUB_STEP_SUMMARY`) and `--format sarif` (SARIF 2.1.0, for GitHub Code Scanning).
+`-o FILE` writes the report to a file. The exit code does not change with either.
+For the change shown in [First lock](#first-lock), `ai-lockfile verify --format markdown`
+prints (real output):
+
+```markdown
+## ai-lockfile
+
+**5 changes**: 0 high, 3 medium, 2 low
+
+| Risk | Change | File |
+|---|---|---|
+| medium | `+ model anthropic claude-3-5-haiku-20241022` `files=src/agents.py status=pinned version=20241022` | `src/agents.py:11` |
+| medium | `~ guardrail bedrock-guardrails gr-support` `version: "2" -> "3"` | `src/agents.py:35` |
+| medium | `~ tool src/agents.py crear_ticket` `'prioridad' changed from optional to required` | `src/agents.py:22` |
+| low | `~ component pypi anthropic-sdk-python` `resolved: -anthropic==0.42.0 +anthropic==0.43.0` | `src/agents.py` |
+| low | `- model anthropic claude-3-5-haiku-latest` `files=src/agents.py status=alias` | `ai.lock` |
+```
+
+Policy violations and vulnerabilities get their own sections. In SARIF each one is a
+result (`ai-lockfile/tool-capability-exec`, `ai-lockfile/policy-denied-model`...; see
+[docs/format.md](docs/format.md#reports)). One result from the same run:
+
+```json
+{"level": "warning", "locations": [{"physicalLocation": {"artifactLocation": {"uri": "src/agents.py"}, "region": {"startLine": 22}}}], "message": {"text": "~ tool src/agents.py crear_ticket: `prioridad` changed from optional to required"}, "ruleId": "ai-lockfile/tool-changed"}
+```
+
+To show them in GitHub (the inputs need a release that has these formats):
+
+```yaml
+permissions:
+  contents: read
+  security-events: write
+steps:
+  - uses: actions/checkout@v7
+  - uses: cr0hn/ai-lockfile@v0
+    with:
+      sarif: true
+      summary: true
+  - uses: github/codeql-action/upload-sarif@v3
+    if: always()
+    with:
+      sarif_file: ai-lockfile.sarif
+```
+
+Do not pass `--format` or `-o` in `args` together with `sarif` or `summary`.
+
+### Known vulnerabilities (OSV)
+
+`ai-lockfile verify --online` and `audit --online` ask [OSV](https://osv.dev) about
+the locked frameworks and SDKs and the MCP servers launched from a pinned npm or
+PyPI package. With `--online`, `verify` exits with 2 on any known vulnerability;
+`audit` only reports it. To run it on every build, set `osv = "warn"` (print) or
+`osv = "fail"` (exit 2) in the [policy](#policy). A network error or a 10 second
+timeout exits with 2. `HTTPS_PROXY` and `NO_PROXY` are respected.
+
+The test fixture, with `mcp-server-git==2025.1.14` as its second MCP server and the
+PyPI registry recorded in `uv.lock` as uv writes it (real output, 2026-12):
+
+```console
+$ ai-lockfile verify --online
+./ai.lock matches the project
+Known vulnerabilities (OSV): 8 in 6 package versions checked
+[high] GHSA-5cgr-j3jf-jw3v mcp-server-git@2025.1.14 severity MODERATE fixed in 2025.9.25
+[high] GHSA-9xwc-hfwc-8w59 mcp-server-git@2025.1.14 severity MODERATE fixed in 2025.12.18
+...
+```
+
+**What is sent:** ecosystem (PyPI or npm), package name and version, and then the
+advisory ids OSV answered with, to fetch their details. Never paths, code, environment
+variable names, URLs, or packages that are not from a public registry. A package is
+sent only when its lockfile says so (`uv.lock`, `poetry.lock`, `Pipfile.lock`,
+`package-lock.json`, Yarn 1 `yarn.lock`). `pnpm-lock.yaml`, `bun.lock`, Yarn Berry,
+`pdm.lock` and `requirements.txt` do not prove the registry, so their packages are
+listed as "Not checked". MCP packages have no lockfile: they are skipped when the
+project's `.npmrc`, `pyproject.toml`, `uv.toml`, the command or its env names point
+to another index, but a registry set only in your user configuration cannot be seen.
 
 ### Policy
 
@@ -399,6 +484,7 @@ checks. To add one, see [docs/rules.md](docs/rules.md).
 
 ## Privacy and secrets
 
+- No network, except the opt-in [OSV check](#known-vulnerabilities-osv).
 - Files named `.env` or `.env.<name>` are never opened. Only example env files
   (`.env.example`...) are read, and only variable names are kept.
 - Prompt and instruction text is hashed, never stored.
@@ -445,7 +531,8 @@ $ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 
 Layout: `rules` (rule loading and self-check), `lexer` (comments and literals),
 `packages` (manifests and lockfiles), `config` (known AI config files), `scan` (walks and applies rules), `lock`
-(format, atomic write), `diff`, `audit`, `cyclonedx`, `main` (CLI).
+(format, atomic write), `diff`, `audit`, `report` (markdown, SARIF), `osv` (the only network code), `cyclonedx`,
+`main` (CLI).
 
 ## Support
 
