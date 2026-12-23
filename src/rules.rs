@@ -89,6 +89,24 @@ struct RawFile {
     file: Vec<RawFileRule>,
     #[serde(default)]
     host: Vec<RawHost>,
+    #[serde(default)]
+    capability: Vec<RawCapability>,
+}
+
+/// The closed set of tool capabilities.
+pub const CAPABILITIES: &[&str] = &[
+    "env", "eval", "exec", "fs-read", "fs-write", "network", "sql",
+];
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCapability {
+    name: String,
+    python: Vec<String>,
+    typescript: Vec<String>,
+    examples: Vec<String>,
+    #[serde(default)]
+    counter_examples: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -294,6 +312,17 @@ pub struct HostRule {
     pub pattern: Regex,
 }
 
+/// What a tool body can do, per language.
+#[derive(Debug)]
+pub struct CapabilityRule {
+    /// One of [`CAPABILITIES`].
+    pub name: String,
+    /// Patterns for Python bodies.
+    pub python: Vec<Regex>,
+    /// Patterns for TypeScript and JavaScript bodies.
+    pub typescript: Vec<Regex>,
+}
+
 /// All compiled rules.
 #[derive(Debug)]
 pub struct RuleSet {
@@ -321,6 +350,8 @@ pub struct RuleSet {
     pub file_globs: GlobSet,
     /// Host rules.
     pub hosts: Vec<HostRule>,
+    /// Capability rules.
+    pub capabilities: Vec<CapabilityRule>,
     /// SHA-256 of all rule files; changes when the rules change.
     pub digest: String,
 }
@@ -360,6 +391,7 @@ impl RuleSet {
             files: vec![],
             file_globs: GlobSet::empty(),
             hosts: vec![],
+            capabilities: vec![],
             digest: String::new(),
         };
         let mut globs = GlobSetBuilder::new();
@@ -466,6 +498,22 @@ impl RuleSet {
                 set.hosts.push(HostRule {
                     pattern: re(file, &h.provider, &h.pattern)?,
                     provider: h.provider,
+                });
+            }
+            for c in raw.capability {
+                if !CAPABILITIES.contains(&c.name.as_str()) {
+                    return Err(Error::invalid(
+                        format!("rules/{file}"),
+                        format!("unknown capability {:?}", c.name),
+                    ));
+                }
+                let all = |ps: &[String]| -> Result<Vec<Regex>> {
+                    ps.iter().map(|p| re(file, &c.name, p)).collect()
+                };
+                set.capabilities.push(CapabilityRule {
+                    python: all(&c.python)?,
+                    typescript: all(&c.typescript)?,
+                    name: c.name,
                 });
             }
         }
@@ -639,6 +687,20 @@ pub fn self_check(files: &[(&str, &str)]) -> Vec<String> {
         for e in &raw.env {
             let r = re(file, &e.provider, &e.pattern).expect("compiled above");
             pattern_examples(&e.provider, vec![&r], &e.examples, &e.counter_examples);
+        }
+        for c in &raw.capability {
+            let rs: Vec<Regex> = c
+                .python
+                .iter()
+                .chain(&c.typescript)
+                .map(|p| re(file, &c.name, p).expect("compiled above"))
+                .collect();
+            pattern_examples(
+                &c.name,
+                rs.iter().collect(),
+                &c.examples,
+                &c.counter_examples,
+            );
         }
         for h in &raw.host {
             let r = re(file, &h.provider, &h.pattern).expect("compiled above");

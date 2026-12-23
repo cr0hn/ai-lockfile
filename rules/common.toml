@@ -304,3 +304,122 @@ globs = ["**/langgraph.json", "**/crewai/config/*.yaml", "**/config/agents.yaml"
 [[file]]
 kind = "guardrail-config"
 globs = ["**/*.co", "**/rails/config.yml", "**/guardrails/**/*.yml", "**/guardrails/**/*.yaml", "**/*.rail"]
+
+# ---- What a tool's implementation can do ----
+# Matched only inside the body of a tool's function, on code with comments blanked; a match
+# that starts inside a string literal is ignored. The set of names is closed (`CAPABILITIES`).
+
+[[capability]]
+name = "exec"
+python = [
+  '''\bsubprocess\.(?:run|Popen|call|check_call|check_output|getoutput|getstatusoutput)\s*\(''',
+  '''\bcreate_subprocess_(?:exec|shell)\s*\(''',
+  '''\bos\.(?:system|popen|posix_spawnp?|spawn[lv]\w*|exec[lv]\w*)\s*\(''',
+  '''\bshell\s*=\s*True\b''',
+]
+typescript = [
+  '''\b(?:execSync|execFile|execFileSync|execAsync|spawnSync)\s*\(''',
+  # Bare `exec(`/`spawn(` only: `regex.exec(s)` is not a process.
+  '''(?:^|[^.\w$])(?:exec|spawn|execa|execaCommand)\s*\(''',
+  '''\b(?:child_process|childProcess|cp)\.(?:exec|spawn|fork)\s*\(''',
+  '''\b(?:Deno\.(?:run|Command)|Bun\.(?:spawn|spawnSync))\s*\(''',
+  '''\bshell\s*:\s*true\b''',
+]
+examples = ["subprocess.run(cmd)", "os.system(c)", "x(shell=True)", "execSync(c)", "exec(c, cb)", "Deno.run({})", "Bun.spawn([c])"]
+counter_examples = ["subprocess.PIPE", "re.exec(s)", "os.path.join(a)", "spawner(x)"]
+
+[[capability]]
+name = "eval"
+python = ['''(?:^|[^.\w])(?:eval|exec|compile)\s*\(''']
+typescript = [
+  '''(?:^|[^.\w$])eval\s*\(''',
+  '''\bnew\s+Function\s*\(''',
+  '''\bvm\.(?:runIn\w*Context|compileFunction)\s*\(''',
+]
+examples = ["eval(x)", "exec(code, {})", "compile(src, 'f', 'exec')", "new Function(body)", "vm.runInContext(c, ctx)"]
+counter_examples = ["evaluate(x)", "re.compile(p)", "model.eval()", "literal_eval(x)", "retrieval (x)"]
+
+[[capability]]
+name = "fs-write"
+python = [
+  '''\bopen\s*\((?:[^()]|\((?:[^()]|\([^()]*\))*\))*?,\s*(?:mode\s*=\s*)?["'][rbtU]*[wax+][rbtwax+U]*["']''',
+  '''\.open\s*\(\s*(?:mode\s*=\s*)?["'][rbtU]*[wax+][rbtwax+U]*["']''',
+  '''\.(?:write_text|write_bytes|unlink|rmdir)\s*\(''',
+  '''\bos\.(?:remove|unlink|rmdir|removedirs|rename|renames|replace)\s*\(''',
+  '''\bshutil\.(?:rmtree|move|copy\w*)\s*\(''',
+]
+typescript = [
+  '''\b(?:fs|fsp|fsPromises|promises)\.(?:writeFile|appendFile|unlink|rm|rmdir|rename|copyFile|cp|truncate|createWriteStream)(?:Sync)?\s*\(''',
+  '''(?:^|[^.\w$])(?:writeFile|appendFile|unlink|writeFileSync|appendFileSync|unlinkSync|rmSync|renameSync|copyFileSync|createWriteStream)\s*\(''',
+  '''\bDeno\.(?:writeTextFile|writeFile|remove|rename)(?:Sync)?\s*\(''',
+  '''\bBun\.write\s*\(''',
+]
+examples = ["open(p, \"w\")", "open(os.path.join(a, b), mode='ab')", "p.write_text(x)", "os.remove(p)", "shutil.rmtree(d)", "fs.writeFileSync(p, d)", "await unlink(p)"]
+counter_examples = ["open(p)", "open(p, \"rb\")", "webbrowser.open(\"about:blank\")", "items.remove(x)", "s.replace(a, b)"]
+
+[[capability]]
+name = "fs-read"
+python = [
+  # `open(x)`, `open(x, "r")`, `open(x, encoding="utf-8")`.
+  '''(?:^|[^.\w]|\b(?:io|aiofiles|codecs|gzip)\.)open\s*\(\s*(?:[^(),]|\((?:[^()]|\([^()]*\))*\))+(?:\)|,\s*(?:mode\s*=\s*)?["'][rbtU]+["']|,\s*(?:encoding|errors)\s*=\s*["'][\w-]*["']\s*\))''',
+  '''\.open\s*\(\s*(?:mode\s*=\s*)?["'][rbtU]+["']''',
+  '''\.(?:read_text|read_bytes|iterdir|rglob|glob)\s*\(''',
+  '''\bglob\.i?glob\s*\(''',
+  '''\bos\.(?:listdir|scandir|walk)\s*\(''',
+]
+typescript = [
+  '''\b(?:fs|fsp|fsPromises|promises)\.(?:readFile|readdir|createReadStream|opendir|glob)(?:Sync)?\s*\(''',
+  '''(?:^|[^.\w$])(?:readFile|readdir|readFileSync|readdirSync|createReadStream|glob|globSync|fg)\s*\(''',
+  '''\b(?:Deno\.(?:readTextFile|readFile|readDir)(?:Sync)?|Bun\.file)\s*\(''',
+]
+examples = ["open(p)", "open(p, 'r', encoding='utf-8')", "p.read_text()", "glob.glob(pat)", "fs.readFile(p)", "await readdir(d)"]
+counter_examples = ["open(p, \"w\")", "urlopen(u)", "db.open()", "reader.readFileName"]
+
+[[capability]]
+name = "network"
+python = [
+  '''\b(?:requests|httpx)\.(?:get|post|put|patch|delete|head|options|request|stream|Session|Client|AsyncClient)\s*\(''',
+  '''\baiohttp\.(?:ClientSession|request)\s*\(''',
+  '''\b(?:urlopen|urlretrieve)\s*\(''',
+  '''\bsocket\.(?:socket|create_connection)\s*\(''',
+  '''\bwebsockets?\.(?:connect|create_connection)\s*\(''',
+  '''\bsmtplib\.SMTP\w*\s*\(''',
+]
+typescript = [
+  '''(?:^|[^.\w$])fetch\s*\(''',
+  '''\b(?:globalThis|window)\.fetch\s*\(''',
+  '''\baxios(?:\.\w+)?\s*(?:<[^()]*>)?\(''',
+  '''\bhttps?\.(?:request|get)\s*\(''',
+  '''\bnew\s+(?:WebSocket|EventSource)\s*\(''',
+  '''\bnet\.(?:connect|createConnection)\s*\(''',
+]
+examples = ["requests.get(u)", "httpx.AsyncClient()", "urllib.request.urlopen(u)", "await fetch(u)", "axios.post<T>(u)", "http.request(o)", "new WebSocket(u)"]
+counter_examples = ["requests.exceptions", "prefetch(x)", "repo.fetch(x)", "socket.on(e)"]
+
+[[capability]]
+name = "sql"
+python = [
+  '''(?i)\b\w*(?:cursor|cur|conn|connection|db|database|session)(?:\(\))?\.(?:execute|executemany|executescript|exec_driver_sql)\s*\(''',
+  '''(?i)\b(?:conn|connection|pool|db)\.(?:fetch|fetchrow|fetchval)\s*\(''',
+  '''(?i)\b\w*(?:db|database|conn|connection|pool|session)\.query\s*\(''',
+  # sqlalchemy `text()` and any `.execute`/`.query` whose literal is SQL.
+  '''(?i)(?:\btext|\.execute|\.query)\s*\(\s*[rf]?["']{1,3}\s*(?:select|insert|update|delete|with|create|drop|alter)\s''',
+]
+typescript = [
+  '''\.\$(?:queryRaw|executeRaw)(?:Unsafe)?\b''',
+  '''\bknex\.raw\s*\(''',
+  '''(?i)(?:\b\w*(?:db|database|conn|connection|pool)|\bsql)\.(?:query|execute)\s*(?:<[^()]*>)?\(''',
+  '''(?i)(?:\.query|\.execute|\bsql)\s*(?:\(\s*)?["'`]\s*(?:select|insert|update|delete|with|create|drop|alter)\s''',
+]
+examples = ["cursor.execute(q)", "session.execute(stmt)", "text(\"SELECT 1\")", "db.query(q)", "prisma.$queryRaw`x`", "knex.raw(q)", "client.query('select 1')", "sql`SELECT * FROM t`"]
+counter_examples = ["agent.execute(task)", "api.query(q)", "text(\"Selected file\")", "tool.execute(args)"]
+
+[[capability]]
+name = "env"
+python = [
+  '''\bos\.(?:environb?|getenv)\b''',
+  '''(?:^|[^.\w])(?:getenv\s*\(|environ(?:\.get\s*\(|\[))''',
+]
+typescript = ['''\b(?:process\.env|Deno\.env|Bun\.env|import\.meta\.env)\b''']
+examples = ["os.environ[\"K\"]", "os.getenv('K')", "process.env.K"]
+counter_examples = ["os.environment", "my_getenv(x)", "process.envelope"]

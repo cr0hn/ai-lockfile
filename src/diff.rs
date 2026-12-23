@@ -162,6 +162,22 @@ fn fields(old: &Map<String, Value>, new: &Map<String, Value>, keys: &[&str]) -> 
             out.extend(params(a, b));
             continue;
         }
+        if f == "capabilities" {
+            // The lock omits an empty list: absent means none.
+            let set = |v: Option<&Value>| -> BTreeSet<String> {
+                v.and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .map(label)
+                    .collect()
+            };
+            let (x, y) = (set(a), set(b));
+            let gone = x.difference(&y).map(|c| format!("- {c}"));
+            let new = y.difference(&x).map(|c| format!("+ {c}"));
+            let list: Vec<String> = gone.chain(new).collect();
+            out.push(format!("capabilities: {}", list.join(" ")));
+            continue;
+        }
         if f == "sha256" {
             continue; // reported below only when nothing else explains the change
         }
@@ -268,6 +284,7 @@ mod tests {
             name: "crear_ticket".into(),
             rule: "r".into(),
             params: p.iter().map(|s| (*s).to_owned()).collect(),
+            capabilities: vec![],
             sha256: "x".into(),
         };
         let gr = |v: &str| Guardrail {

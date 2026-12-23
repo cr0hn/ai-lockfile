@@ -11,7 +11,7 @@ is written to `ai.lock` as `rules`.
 | `typescript.toml` | The same for TypeScript and JavaScript |
 | `models.toml` | Model id families per provider: which literal is a model id, and whether it is pinned |
 | `guardrails.toml` | Guardrail usage in code |
-| `common.toml` | Runtime model references, settings, provider env var names, endpoint hosts, AI file globs |
+| `common.toml` | Runtime model references, tool capabilities, settings, provider env var names, endpoint hosts, AI file globs |
 
 ## Rule types
 
@@ -44,11 +44,17 @@ counter_examples = ["claude"]
 [[setting]]                    # group `value`; kind parameter | endpoint | region | api-version | header
 [[env]]                        # pattern on the variable name -> provider
 [[host]]                       # pattern on an endpoint host -> provider
+[[capability]]                 # name (closed set), python and typescript pattern lists; see below
 [[file]]                       # globs of AI files; `directory = true` hashes the parent directory
 ```
 
 Patterns use Rust `regex` syntax (no look-around). Package, tool, guardrail, MCP, prompt and
 setting patterns run on the source with comments blanked out and string literals intact.
+
+`[[capability]]` patterns run only inside the body of a tool's function, and a match that
+starts inside a string literal is ignored. `name` must be one of `env`, `eval`, `exec`,
+`fs-read`, `fs-write`, `network`, `sql`; `examples` and `counter_examples` are checked against
+the Python and TypeScript patterns together.
 
 ## Adding a rule
 

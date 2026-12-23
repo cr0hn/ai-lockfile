@@ -179,7 +179,11 @@ pub struct Tool {
     /// Parameters in declaration order; optional ones end in `?`.
     #[serde(default)]
     pub params: Vec<String>,
-    /// SHA-256 of the declaration (decorator, signature and docstring; or description and schema).
+    /// What the implementation can do (`exec`, `network`...), sorted; see `docs/format.md`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub capabilities: Vec<String>,
+    /// SHA-256 of the declaration (decorator, signature and docstring; or description and schema),
+    /// combined with the capabilities when there are any.
     pub sha256: String,
 }
 

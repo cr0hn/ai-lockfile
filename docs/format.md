@@ -61,8 +61,9 @@ string and fragment; path segments that look like keys (`sk-`/`ghp_` prefixes, o
 **Files named `.env` or `.env.<name>` that are not examples are never opened.**
 
 **tool**: `file`, `name`, `rule`, `params` (declaration order; `?` marks optional),
-`sha256` of the declaration. Python: decorator, signature and docstring (body excluded, so
-implementation changes do not churn the lock). Class-based Python tools (`class X(BaseTool):`):
+`capabilities` (see [Tool capabilities](#tool-capabilities)), `sha256` of the declaration (and of
+the capabilities, if any). Python: decorator, signature and docstring (body excluded, so
+implementation changes do not churn the lock unless they change the capabilities). Class-based Python tools (`class X(BaseTool):`):
 the `name` class attribute (else the class name) is the tool name, `params` come from `_run`/
 `run`/`_arun`, and the hash covers the class header, `name`, `description`, `args_schema` and
 the `_run` signature. TypeScript: `name`/`id`/`description`/schema are read only at the top
@@ -86,6 +87,28 @@ values (the hash covers the template, never runtime text). The text is never sto
 **file**: `path`, `kind` (`mcp-config`, `skill`, `agent-instructions`, `subagent`,
 `command`, `prompt`, `agent-config` (also every AI config file above), `guardrail-config`), `sha256`. A skill is the directory
 that contains `SKILL.md`, fingerprinted as a whole.
+
+## Tool capabilities
+
+`capabilities` is what a tool's implementation can do, sorted, from this closed set. It is
+omitted when nothing is found or the implementation is not in the same file.
+
+| Capability | Meaning |
+|---|---|
+| `env` | reads environment variables (where secrets live) |
+| `eval` | evaluates code (`eval`, `exec`, `compile`, `new Function`, `vm`) |
+| `exec` | starts processes (`subprocess`, `os.system`, `child_process`, `shell=True`) |
+| `fs-read` | reads or lists files |
+| `fs-write` | writes, moves or deletes files |
+| `network` | opens connections (`requests`, `httpx`, `fetch`, `axios`, sockets) |
+| `sql` | runs SQL through a database client |
+
+The code read is, for Python, the decorated or registered `def` (class tools: `_run`, `run`,
+`_arun`, `arun`, `execute`, `_execute`); for TypeScript, the `execute`, `func`, `handler` or `run` entry or the function
+argument of the tool call, or the function it names. Detection is static and textual: only the
+same file, no imports followed, no calls to helpers followed, comments and strings ignored. So
+an absent capability is not a proof that the tool lacks it. A capability change also changes
+the tool's `sha256`, and `verify` / `diff` print it (`capabilities: + exec`).
 
 ## AI config files
 

@@ -649,8 +649,9 @@ fn source(
             } else {
                 ts_tool(&lexed, whole.start(), whole.end(), named)
             };
-            if let Some((name, params, sha256)) = tool {
+            if let Some((name, params, sha256, bodies)) = tool {
                 acc.tools.push(Tool {
+                    capabilities: capabilities(rules, &lexed, &bodies, lang),
                     file: rel.to_owned(),
                     name,
                     rule: t.id.clone(),
@@ -710,6 +711,206 @@ fn source(
             }
         }
     }
+}
+
+/// What a tool declaration yields: name, params, declaration hash and the byte ranges of
+/// the code that implements it (empty when it cannot be found in this file).
+type Found = (String, Vec<String>, String, Vec<Range>);
+type Range = (usize, usize);
+
+/// Capabilities whose patterns match inside `bodies`, outside string literals.
+fn capabilities(rules: &RuleSet, lexed: &Lexed, bodies: &[Range], lang: Language) -> Vec<String> {
+    let mut out: Vec<String> = rules
+        .capabilities
+        .iter()
+        .filter(|c| {
+            let patterns = if lang == Language::Python {
+                &c.python
+            } else {
+                &c.typescript
+            };
+            bodies.iter().any(|&(a, b)| {
+                patterns.iter().any(|re| {
+                    re.find_iter(&lexed.code[a..b]).any(|m| {
+                        // A pattern may consume the character before the call: judge the call.
+                        let word = m
+                            .as_str()
+                            .find(|ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_'))
+                            .unwrap_or(0);
+                        !in_literal(lexed, a + m.start() + word)
+                    })
+                })
+            })
+        })
+        .map(|c| c.name.clone())
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Body of the Python `def` whose parameter list opens at `open`: the rest of its line and
+/// every following line indented deeper than the `def`.
+fn py_body(lexed: &Lexed, open: usize) -> Option<Range> {
+    let code = &lexed.code;
+    let close = closing(lexed, open)?;
+    let colon = close + code[close..].find(':')?;
+    let line = code[..open].rfind('\n').map_or(0, |i| i + 1);
+    let indent = code[line..].len() - code[line..].trim_start().len();
+    let mut end = code[colon..]
+        .find('\n')
+        .map_or(code.len(), |i| colon + i + 1);
+    for l in code[end..].split_inclusive('\n') {
+        let t = l.trim_start();
+        // Lines inside a string, and closing brackets, do not end the block.
+        if !(t.is_empty()
+            || l.len() - t.len() > indent
+            || in_literal(lexed, end)
+            || t.starts_with([')', ']', '}']))
+        {
+            break;
+        }
+        end += l.len();
+    }
+    Some((colon + 1, end))
+}
+
+/// Body of the only `def name(` of the file; two definitions would be a guess.
+fn py_function_body(lexed: &Lexed, indent: &str, name: &str) -> Option<Range> {
+    let re = Regex::new(&format!(
+        r"(?m)^{indent}(?:async\s+)?def\s+{}\s*\(",
+        regex::escape(name)
+    ))
+    .ok()?;
+    let mut found = re
+        .find_iter(&lexed.code)
+        .filter(|m| !in_literal(lexed, m.end() - 1));
+    let m = found.next()?;
+    found
+        .next()
+        .is_none()
+        .then(|| py_body(lexed, m.end() - 1))?
+}
+
+/// End of the TypeScript expression that starts at `from`: the first `;`, or line break that
+/// does not continue it, outside brackets.
+fn ts_expression_end(lexed: &Lexed, from: usize) -> usize {
+    let code = &lexed.code;
+    let b = code.as_bytes();
+    let mut i = from;
+    while i < b.len() {
+        if let Ok(k) = lexed.literals.binary_search_by_key(&i, |l| l.start) {
+            i = lexed.literals[k].end;
+            continue;
+        }
+        match b[i] {
+            b'(' | b'[' | b'{' => {
+                i = closing(lexed, i).map_or(b.len(), |c| c + 1);
+                continue;
+            }
+            b';' | b')' | b']' | b'}' => break,
+            b'\n' => {
+                let before = code[from..i].trim_end();
+                let after = code[i..].trim_start();
+                let continues = before.is_empty()
+                    || before.ends_with(['=', '>', ',', '&', '|', '?', ':', '+'])
+                    || after.starts_with(['.', '?', ':', '{', '=', '&', '|', '+']);
+                if !continues {
+                    break;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Body of the function called `name` declared once in this file (`function name(`, or a
+/// variable holding an arrow or function expression).
+fn ts_function_body(lexed: &Lexed, name: &str) -> Option<Range> {
+    let code = &lexed.code;
+    let name = regex::escape(name);
+    let re = Regex::new(&format!(
+        r"(?:\bfunction\s*\*?\s*{name}\s*(?:<[^()]*>)?(?P<open>\()|\b(?:const|let|var)\s+{name}\s*(?::(?:[^=;]|=>)*)?=(?P<value>))(?:$|[^>=])"
+    ))
+    .ok()?;
+    // `$` is a word character in JavaScript but not for `\b`: the names here are plain.
+    let mut found = re
+        .captures_iter(code)
+        .filter(|c| !in_literal(lexed, c.get(0).expect("group 0").start() + 1));
+    let c = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    if let Some(open) = c.name("open") {
+        let close = closing(lexed, open.start())?;
+        // The `{` of the body, not one inside a generic return type (`Promise<{ ok }>`).
+        let mut angles = 0i32;
+        let (at, _) = code[close..].char_indices().find(|&(_, ch)| {
+            angles += i32::from(ch == '<') - i32::from(ch == '>');
+            ch == '{' && angles <= 0
+        })?;
+        let mut brace = close + at;
+        // `): { a: string } {`: the first braces are the return type.
+        let end = closing(lexed, brace)?;
+        let next = end + 1 + (code[end + 1..].len() - code[end + 1..].trim_start().len());
+        if code[next..].starts_with('{') {
+            brace = next;
+        }
+        return Some((brace, closing(lexed, brace)? + 1));
+    }
+    let from = c.name("value")?.start();
+    let end = ts_expression_end(lexed, from);
+    let value = &code[from..end];
+    (value.contains("=>") || value.contains("function")).then_some((from, end))
+}
+
+static TS_REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[A-Za-z_$][\w$]*)$").expect("valid regex"));
+
+/// Keys of a tool object that hold its implementation.
+const TS_BODY_KEYS: &[&str] = &["execute", "func", "handler", "run"];
+
+/// Code that implements a TS tool: the `execute`/`func`/`handler`/`run` entries of its object
+/// and the function arguments of the call, following a name to a function of the same file.
+fn ts_bodies(lexed: &Lexed, entries: &[Range], args: &[Range]) -> Vec<Range> {
+    let code = &lexed.code;
+    let mut out = Vec::new();
+    let mut value = |a: usize, b: usize| {
+        let text = code[a..b].trim();
+        if TS_REFERENCE.is_match(text) {
+            out.extend(ts_function_body(lexed, text));
+        } else if text.contains("=>") || text.starts_with("function") || text.starts_with("async ")
+        {
+            out.push((a, b));
+        }
+    };
+    for &(a, b) in args {
+        if !code[a..b].trim_start().starts_with('{') {
+            value(a, b);
+        }
+    }
+    let mut methods = Vec::new();
+    for &(a, b) in entries {
+        let text = code[a..b].trim_start();
+        let method = text.strip_prefix("async ").unwrap_or(text).trim_start();
+        let method = method.trim_start_matches('*');
+        for key in TS_BODY_KEYS {
+            let Some(rest) = method.strip_prefix(key).map(str::trim_start) else {
+                continue;
+            };
+            if rest.starts_with(['(', '<']) {
+                methods.push((a, b));
+            } else if let Some(v) = rest.strip_prefix(':') {
+                value(b - v.len(), b);
+            } else if rest.trim_end().is_empty() {
+                value(a, b);
+            }
+        }
+    }
+    out.extend(methods);
+    out
 }
 
 /// Whether `pos` lies inside a string literal (docstrings, markdown samples), not at its opening quote.
@@ -1516,12 +1717,7 @@ fn py_params(lexed: &Lexed, open: usize, close: usize) -> Vec<String> {
     params
 }
 
-fn python_tool(
-    lexed: &Lexed,
-    start: usize,
-    end: usize,
-    named: Option<String>,
-) -> Option<(String, Vec<String>, String)> {
+fn python_tool(lexed: &Lexed, start: usize, end: usize, named: Option<String>) -> Option<Found> {
     let def_at = after_decorators(lexed, end);
     let c = PY_DEF.captures(&lexed.code[def_at..])?;
     let open = def_at + c.get(0)?.end() - 1;
@@ -1537,16 +1733,12 @@ fn python_tool(
         named.unwrap_or_else(|| c[1].to_owned()),
         params,
         sha256_text(decl.as_bytes()),
+        py_body(lexed, open).into_iter().collect(),
     ))
 }
 
 /// Dispatches a Python tool match: a class, a decorator, or a call (see [`python_call_tool`]).
-fn python_match(
-    lexed: &Lexed,
-    id: &str,
-    start: usize,
-    end: usize,
-) -> Option<(String, Vec<String>, String)> {
+fn python_match(lexed: &Lexed, id: &str, start: usize, end: usize) -> Option<Found> {
     let code = &lexed.code;
     let head = code[start..].trim_start();
     if head.starts_with("class") {
@@ -1612,12 +1804,7 @@ static PY_TOOL_IMPORT: LazyLock<Regex> = LazyLock::new(|| {
 /// `FunctionTool(f)`, or registered as `server.tool(...)(f)` (rule ids ending `-registration`).
 /// The pattern ends at the `(`. Name: the top-level `name=` literal, else the function
 /// (`func=`/`fn=`/first positional identifier). Params come from that function's `def` in the file.
-fn python_call_tool(
-    lexed: &Lexed,
-    id: &str,
-    start: usize,
-    end: usize,
-) -> Option<(String, Vec<String>, String)> {
+fn python_call_tool(lexed: &Lexed, id: &str, start: usize, end: usize) -> Option<Found> {
     let code = &lexed.code;
     let start = start + (code[start..].len() - code[start..].trim_start().len());
     let line = code[..start].rfind('\n').map_or(0, |i| i + 1);
@@ -1645,6 +1832,8 @@ fn python_call_tool(
     };
     let mut func = None;
     let mut positional = None;
+    // The function as written, to tell `self.search` from `other_module.search`.
+    let mut written = [None, None];
     for &(a, b) in &args {
         let text = lexed.code[a..b].trim();
         let ident = |t: &str| {
@@ -1660,9 +1849,11 @@ fn python_call_tool(
         if let Some((key, at)) = kwarg(&lexed.code[a..b]) {
             if matches!(key, "func" | "fn") && func.is_none() {
                 func = ident(&lexed.code[a + at..b]);
+                written[0] = Some(lexed.code[a + at..b].trim());
             }
         } else if positional.is_none() {
             positional = Some(ident(text));
+            written[1] = Some(text);
         }
     }
     let func = func.or(positional.flatten());
@@ -1690,10 +1881,21 @@ fn python_call_tool(
         return None;
     }
     let params = params.unwrap_or_default();
+    let body = written[0].or(written[1]).and_then(|w| {
+        let local = w
+            .strip_prefix("self.")
+            .or_else(|| w.strip_prefix("cls."))
+            .unwrap_or(w);
+        let indent = if registration { "" } else { r"[ \t]*" };
+        (!local.contains('.'))
+            .then(|| py_function_body(lexed, indent, local))
+            .flatten()
+    });
     Some((
         name,
         params,
         sha256_text(normalize_ws(&code[start..call_end]).as_bytes()),
+        body.into_iter().collect(),
     ))
 }
 
@@ -1707,13 +1909,15 @@ static PY_RUN: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(?:async\s+)?def\s+(?:_run|run|_arun)\s*\(").expect("valid regex")
 });
 
+/// Methods that implement a class tool; wider than [`PY_RUN`], which also gives the params.
+static PY_BODY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:async\s+)?def\s+(?:_run|run|_arun|arun|execute|_execute)\s*\(")
+        .expect("valid regex")
+});
+
 /// A class-based tool (`class X(BaseTool):`): `start..end` is the class header. The tool is
 /// named by its `name` class attribute (else the class); params come from `_run`/`run`/`_arun`.
-fn python_class_tool(
-    lexed: &Lexed,
-    start: usize,
-    end: usize,
-) -> Option<(String, Vec<String>, String)> {
+fn python_class_tool(lexed: &Lexed, start: usize, end: usize) -> Option<Found> {
     let code = &lexed.code;
     let header = &code[start..end];
     let class_indent = header.len() - header.trim_start().len();
@@ -1735,6 +1939,7 @@ fn python_class_tool(
     let mut body_indent = None;
     let mut attrs: BTreeMap<&str, String> = BTreeMap::new();
     let mut run_sig = None;
+    let mut bodies = Vec::new();
     let mut pos = end;
     for line in code[end..].split_inclusive('\n') {
         let trimmed = line.trim_start();
@@ -1769,11 +1974,13 @@ fn python_class_tool(
                 key
             };
             attrs.entry(key).or_insert(value);
-        } else if run_sig.is_none()
-            && let Some(m) = PY_RUN.find(trimmed)
-        {
+        } else if let Some(m) = PY_BODY.find(trimmed) {
             let open = here + m.end() - 1;
-            if let Some(close) = closing(lexed, open) {
+            bodies.extend(py_body(lexed, open));
+            if run_sig.is_none()
+                && PY_RUN.is_match(trimmed)
+                && let Some(close) = closing(lexed, open)
+            {
                 let colon = code[close..].find(':').map_or(close, |i| i + close);
                 run_sig = Some((open, close, normalize_ws(&code[here..=colon])));
             }
@@ -1808,7 +2015,7 @@ fn python_class_tool(
     if name.starts_with('_') {
         return None;
     }
-    Some((name, params, sha256_text(decl.as_bytes())))
+    Some((name, params, sha256_text(decl.as_bytes()), bodies))
 }
 
 static PY_SCHEMA_REF: LazyLock<Regex> = LazyLock::new(|| {
@@ -2016,20 +2223,17 @@ fn json_schema_params(lexed: &Lexed, brace: usize) -> Option<(Vec<String>, Strin
     Some((params, normalize_ws(&lexed.code[brace..=bclose])))
 }
 
-fn ts_tool(
-    lexed: &Lexed,
-    start: usize,
-    end: usize,
-    named: Option<String>,
-) -> Option<(String, Vec<String>, String)> {
+fn ts_tool(lexed: &Lexed, start: usize, end: usize, named: Option<String>) -> Option<Found> {
     let open = lexed.code[start..end].rfind('(').map(|i| i + start)?;
     let close = closing(lexed, open)?;
     // `server.tool("name", ...)`: the name is the first argument, not a key.
     let positional = lexed.literal_at(open + 1).is_some();
     // Keys are read at depth 1 of the first object-literal argument, in any position:
     // `execute` bodies are not config and `tool(fn, { name })` keeps it second.
-    let entries = split_top(lexed, open + 1, close)
-        .into_iter()
+    let args = split_top(lexed, open + 1, close);
+    let entries = args
+        .iter()
+        .copied()
         .find(|&(a, b)| lexed.code[a..b].trim_start().starts_with('{'))
         .and_then(|(a, b)| {
             let brace = a + (lexed.code[a..b].len() - lexed.code[a..b].trim_start().len());
@@ -2085,7 +2289,8 @@ fn ts_tool(
         })
         .unwrap_or_default();
     let decl = format!("{description}\n{schema_text}");
-    Some((name, params, sha256_text(decl.as_bytes())))
+    let bodies = ts_bodies(lexed, &entries, &args);
+    Some((name, params, sha256_text(decl.as_bytes()), bodies))
 }
 
 type GuardrailKey = (String, String, Option<String>, Option<String>);
@@ -2232,15 +2437,25 @@ fn assemble(mut acc: Acc, rules: &RuleSet) -> Lock {
     for t in acc.tools {
         match at.entry((t.file.clone(), t.name.clone())) {
             std::collections::btree_map::Entry::Occupied(e) => {
-                if t.params.len() > tools[*e.get()].params.len() {
-                    tools[*e.get()] = t;
+                let kept = &mut tools[*e.get()];
+                let mut caps = std::mem::take(&mut kept.capabilities);
+                caps.extend(t.capabilities.iter().cloned());
+                caps.sort();
+                caps.dedup();
+                if t.params.len() > kept.params.len() {
+                    *kept = t;
                 }
+                kept.capabilities = caps;
             }
             std::collections::btree_map::Entry::Vacant(e) => {
                 e.insert(tools.len());
                 tools.push(t);
             }
         }
+    }
+    // A capability change must change the tool's hash; without any, the hash is the declaration's.
+    for t in tools.iter_mut().filter(|t| !t.capabilities.is_empty()) {
+        t.sha256 = sha256_text(format!("{}\n{}", t.sha256, t.capabilities.join(",")).as_bytes());
     }
     lock.tools = tools;
     lock.mcp = acc.mcp;
@@ -3049,6 +3264,176 @@ mod tests {
             ("b.py", "b = 'google/gemini-2.5-pro'\n"),
         ]);
         assert_eq!(apart.len(), 2, "{apart:?}");
+    }
+
+    fn caps(src: &str, lang: Language) -> Vec<String> {
+        let rel = if lang == Language::Python {
+            "a.py"
+        } else {
+            "a.ts"
+        };
+        let tools = tools_of(src, rel, lang);
+        assert_eq!(tools.len(), 1, "{src}");
+        tools[0].capabilities.clone()
+    }
+
+    fn py_caps(body: &str) -> Vec<String> {
+        caps(
+            &format!("@tool\ndef t(a):\n    {body}\n\nother = 1\n"),
+            Language::Python,
+        )
+    }
+
+    fn ts_caps(body: &str) -> Vec<String> {
+        caps(
+            &format!(
+                "const t = tool({{ description: 'd', execute: async (a) => {{ {body}\n }} }});\n"
+            ),
+            Language::Typescript,
+        )
+    }
+
+    #[test]
+    fn python_capabilities_positive_and_negative() {
+        for (cap, yes, no) in [
+            ("exec", "subprocess.run(a)", "x = subprocess.PIPE"),
+            ("exec", "os.system(a)", "os.path.join(a)"),
+            ("exec", "os.popen(a)", "# subprocess.run(a)"),
+            ("exec", "launch(a, shell=True)", "s = \"subprocess.run(a)\""),
+            ("eval", "eval(a)", "evaluate(a)"),
+            ("eval", "exec(a)", "s = \"eval(a)\""),
+            ("eval", "compile(a, 'f', 'exec')", "re.compile(a)"),
+            ("fs-write", "open(a, \"w\")", "items.remove(a)"),
+            (
+                "fs-write",
+                "open(os.path.join(a, 'x'), mode='a')",
+                "s = 'open(a, \"w\")'",
+            ),
+            ("fs-write", "Path(a).write_text('x')", "# os.remove(a)"),
+            ("fs-write", "shutil.rmtree(a)", "a.replace('b', 'c')"),
+            ("fs-read", "return open(a).read()", "webbrowser.open(a)"),
+            ("fs-read", "open(a, encoding='utf-8')", "s = 'open(a)'"),
+            ("fs-read", "Path(a).read_text()", "urlopen_count = 1"),
+            ("fs-read", "glob.glob(a)", "# glob.glob(a)"),
+            ("network", "requests.get(a)", "requests.exceptions.Timeout"),
+            ("network", "httpx.AsyncClient()", "s = 'requests.get(a)'"),
+            ("sql", "cursor.execute(a)", "agent.execute(a)"),
+            (
+                "sql",
+                "engine.run(text(\"SELECT 1\"))",
+                "label = text('Selected')",
+            ),
+            ("env", "os.environ['K']", "# os.getenv('K')"),
+            ("env", "os.getenv('K')", "s = 'os.environ'"),
+        ] {
+            assert_eq!(py_caps(yes), [cap], "{yes}");
+            assert!(!py_caps(no).iter().any(|c| c == cap), "{no}");
+        }
+    }
+
+    #[test]
+    fn typescript_capabilities_positive_and_negative() {
+        for (cap, yes, no) in [
+            ("exec", "execSync(a)", "/x/.exec(a)"),
+            ("exec", "child_process.spawn(a)", "// execSync(a)"),
+            ("exec", "new Deno.Command(a); Deno.run(a)", "re.exec(a)"),
+            ("exec", "Bun.spawn([a])", "const s = 'Bun.spawn(a)'"),
+            ("eval", "eval(a)", "evaluate(a)"),
+            ("eval", "new Function(a)", "const s = `eval(${a})`"),
+            ("eval", "vm.runInContext(a, c)", "/* eval(a) */"),
+            (
+                "fs-write",
+                "await fs.promises.writeFile(a, 'x')",
+                "map.rm(a)",
+            ),
+            ("fs-write", "unlinkSync(a)", "const s = 'fs.rm(a)'"),
+            ("fs-read", "await readFile(a)", "// fs.readFile(a)"),
+            ("network", "await fetch(a)", "await repo.fetch(a)"),
+            ("network", "axios.get(a)", "prefetch(a)"),
+            ("sql", "prisma.$queryRaw`SELECT 1`", "api.query(a)"),
+            ("sql", "knex.raw(a)", "const s = 'knex.raw(a)'"),
+            ("env", "return process.env.KEY", "return process.envelope"),
+        ] {
+            assert_eq!(ts_caps(yes), [cap], "{yes}");
+            assert!(!ts_caps(no).iter().any(|c| c == cap), "{no}");
+        }
+    }
+
+    #[test]
+    fn python_bodies_of_each_tool_shape() {
+        let py = |src: &str| caps(src, Language::Python);
+        // Only the tool's own block, not what follows or a string that looks like a dedent.
+        assert_eq!(
+            py("@tool\ndef t(a):\n    return a\n\ndef u():\n    os.system('x')\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            py("@tool\ndef t(a):\n    q = \"\"\"\nx\n\"\"\"\n    os.system(q)\n"),
+            ["exec"]
+        );
+        assert_eq!(
+            py(
+                "class T(BaseTool):\n    name = 't'\n    def _run(self, a):\n        os.system(a)\n    async def _arun(self, a):\n        requests.get(a)\n    def helper(self):\n        eval(a)\n"
+            ),
+            ["exec", "network"]
+        );
+        assert_eq!(
+            py("def f(a):\n    eval(a)\n\nx = StructuredTool.from_function(func=f, name='x')\n"),
+            ["eval"]
+        );
+        assert_eq!(
+            py(
+                "class T(BaseTool):\n    name = 't'\n    async def execute(self, a):\n        os.system(a)\n"
+            ),
+            ["exec"]
+        );
+        // Not found, ambiguous or in another module: nothing.
+        assert_eq!(
+            py("x = StructuredTool.from_function(func=f, name='x')\n"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            py("def f():\n    eval(1)\n\nx = StructuredTool.from_function(func=mod.f, name='x')\n"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn typescript_bodies_of_each_tool_shape() {
+        let ts = |src: &str| caps(src, Language::Typescript);
+        for src in [
+            "const t = tool({ description: 'd', async execute(a) { execSync(a) } });",
+            "async function go(a): Promise<{ ok: boolean }> { execSync(a) }\nconst t = tool({ description: 'd', execute: go });",
+            "const execute = async (a) => {\n  execSync(a)\n}\nconst t = tool({ description: 'd', execute });",
+            "const t = tool(async (a) => execSync(a), { name: 't' });",
+            "server.tool('t', { a: z.string() }, async (a) => { execSync(a) });",
+            "const h = async (a) => execSync(a);\nserver.registerTool('t', {}, h);",
+        ] {
+            assert_eq!(ts(src), ["exec"], "{src}");
+        }
+        assert_eq!(
+            ts(
+                "const t = tool({ description: 'd', execute: imported });\nfunction other() { execSync(1) }\n"
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            ts("const t = tool({ description: 'run execSync(x)' });"),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn capabilities_change_the_tool_hash() {
+        let rules = RuleSet::embedded().unwrap();
+        let sha = |body: &str| {
+            let src = format!("@tool\ndef t(a):\n    {body}\n");
+            assemble(acc_of(&src, "a.py", Language::Python), &rules).tools[0]
+                .sha256
+                .clone()
+        };
+        assert_eq!(sha("return a"), sha("return a + 1"));
+        assert_ne!(sha("return a"), sha("os.system(a)"));
     }
 
     #[test]
