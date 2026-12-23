@@ -55,6 +55,42 @@ fn valid_sarif(text: &[u8]) -> Value {
 }
 
 #[test]
+fn names_cannot_forge_workflow_commands() {
+    let dir = drifted();
+    let name = r"x\n::error::forged\n::stop-commands::tok\u001b|`##[warning]w";
+    let mcp = format!(r#"{{"mcpServers": {{"{name}": {{"command": "npx", "args": ["s"]}}}}}}"#);
+    fs::write(dir.path().join(".mcp.json"), mcp).unwrap();
+    let lock = fs::read_to_string(dir.path().join("ai.lock")).unwrap();
+    fs::write(
+        dir.path().join("ai.lock"),
+        format!("{lock}allowed-mcp = []\n"),
+    )
+    .unwrap();
+    for args in [
+        &["verify"][..],
+        &["verify", "--format", "markdown"],
+        &["diff"],
+        &["audit"],
+    ] {
+        let assert = run(&dir, args);
+        let output = assert.get_output();
+        let all = [&output.stdout[..], &output.stderr[..]].concat();
+        let all = String::from_utf8(all).unwrap();
+        for line in all.lines() {
+            assert!(!line.trim_start().starts_with("::"), "{args:?}: {all}");
+        }
+        assert!(!all.contains('\u{1b}'), "{args:?}: {all}");
+        assert!(!all.contains("##["), "{args:?}: {all}");
+        if args != ["audit"] {
+            assert!(all.contains(r"x\n::error::forged\n"), "{args:?}: {all}");
+        }
+    }
+    run(&dir, &["verify"])
+        .code(2)
+        .stderr(contains(r"MCP server x\n::error::forged"));
+}
+
+#[test]
 fn verify_markdown() {
     let dir = drifted();
     let assert = run(&dir, &["verify", "--format", "markdown"]).code(2);

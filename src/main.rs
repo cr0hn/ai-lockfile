@@ -210,7 +210,7 @@ fn main() -> ExitCode {
     match run(cli.command) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", diff::clean_lines(&e.to_string()));
             ExitCode::from(2)
         }
     }
@@ -226,7 +226,7 @@ fn current(root: &Path, rules: &RuleSet, committed: &Lock) -> Result<Lock> {
 /// Prints failed rules (`--require` and `[policy]`) on stderr.
 fn print_violations(violations: &[policy::Violation]) {
     for v in violations {
-        eprintln!("policy failed: {v}");
+        eprintln!("policy failed: {}", diff::clean(&v.to_string()));
     }
 }
 
@@ -235,9 +235,9 @@ fn render(input: &report::Input, format: ReportFormat, text_end: &str) -> String
     match format {
         ReportFormat::Text => {
             let mut s = diff::render(input.diff);
-            s.push_str(text_end);
+            s.push_str(&diff::clean_lines(text_end));
             if let Some(o) = input.osv {
-                s.push_str(&osv::render(o));
+                s.push_str(&diff::clean_lines(&osv::render(o)));
             }
             s
         }
@@ -338,9 +338,9 @@ fn audit_lock(
     let a = audit::audit(&lock);
     match format {
         OutputFormat::Text => {
-            out(&audit::render(&a));
+            out(&diff::clean_lines(&audit::render(&a)));
             if let Some(o) = &found {
-                out(&osv::render(o));
+                out(&diff::clean_lines(&osv::render(o)));
             }
         }
         OutputFormat::Json => {
@@ -403,7 +403,7 @@ fn run(command: Command) -> Result<ExitCode> {
             };
             out(&format!(
                 "{state} {}: {} components, {} models, {} guardrails, {} MCP servers, {} tools\n",
-                path.display(),
+                diff::clean(&path.display().to_string()),
                 lock.components.len(),
                 lock.models.len(),
                 lock.guardrails.len(),
@@ -424,7 +424,9 @@ fn run(command: Command) -> Result<ExitCode> {
             report: output,
         } => {
             let (path, root, r) = if let [old, new] = locks.as_slice() {
-                let r = diff::compare(&Lock::read(old)?, &Lock::read(new)?);
+                let mut r = diff::compare(&Lock::read(old)?, &Lock::read(new)?);
+                let (a, b) = (policy::table(old)?, policy::table(new)?);
+                diff::compare_policy(&mut r, a.as_ref(), b.as_ref());
                 (new.clone(), None, r)
             } else {
                 let path = target.lock_path();

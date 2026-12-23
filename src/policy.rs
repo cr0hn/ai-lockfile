@@ -142,6 +142,7 @@ fn complete(text: &str) -> bool {
 /// Separates the `[policy]` table: returns the text with those lines blanked (line numbers
 /// are kept) and the block. Text that is not valid TOML is returned as is.
 pub(crate) fn split(text: &str, origin: &str) -> Result<(String, Option<Block>)> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let none = || Ok((text.to_owned(), None));
     if !text.contains("policy") {
         return none();
@@ -207,6 +208,32 @@ pub(crate) fn split(text: &str, origin: &str) -> Result<(String, Option<Block>)>
     Ok((blanked, Some(block)))
 }
 
+/// Whether a line of a text that may not be TOML looks like it declares a policy:
+/// `[policy]`, `[ "policy" ]`, `[[policy]]`, `[policy.x]`, `policy = ...`.
+fn looks_like_policy(text: &str) -> bool {
+    text.lines().any(|l| {
+        let l = l.trim_start_matches(|c: char| c.is_whitespace() || "[\"'\u{feff}".contains(c));
+        l.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("policy"))
+            && l[6..]
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_alphanumeric() && c != '_' && c != '-')
+    })
+}
+
+/// The `[policy]` table of the lockfile at `path` as written, not validated: what `diff`
+/// compares.
+pub fn table(path: &Path) -> Result<Option<toml::Table>> {
+    let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let doc: toml::Table =
+        toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| Error::Parse {
+            origin: path.display().to_string(),
+            message: e.to_string(),
+        })?;
+    Ok(doc.get("policy").and_then(toml::Value::as_table).cloned())
+}
+
 /// The policy of the lockfile at `path`, validated. `None` when there is no file or no policy.
 /// A file that seems to have a policy but cannot be read as TOML is an error, so that
 /// `generate` never drops a policy.
@@ -221,19 +248,22 @@ pub fn load(path: &Path) -> Result<Option<(Policy, Block)>> {
         Err(e) => return Err(Error::io(path, e)),
     };
     let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}');
     let origin = path.display().to_string();
-    let seems = text.lines().any(|l| {
-        let l = l.trim_start();
-        l.starts_with("[policy") || l.starts_with("policy")
-    });
-    if !seems && !complete(&text) {
+    let seems = looks_like_policy(text);
+    if !seems && !complete(text) {
         return Ok(None);
     }
-    let doc: Doc = toml::from_str(&text).map_err(|e| Error::Parse {
-        origin: origin.clone(),
-        message: e.to_string(),
+    let doc: Doc = toml::from_str(text).map_err(|e| {
+        Error::invalid(
+            &origin,
+            format!(
+                "cannot read this lock and it has a [policy], so it is not overwritten: \
+                 fix it by hand\n{e}"
+            ),
+        )
     })?;
-    let (Some(policy), (_, Some(block))) = (doc.policy, split(&text, &origin)?) else {
+    let (Some(policy), (_, Some(block))) = (doc.policy, split(text, &origin)?) else {
         return Ok(None);
     };
     policy.validate(&origin)?;
@@ -566,6 +596,30 @@ mod tests {
         assert!(block.text.ends_with("]\n# tail"));
         assert_eq!(rest.lines().count(), text.lines().count());
         assert!(!rest.contains("policy"));
+    }
+
+    #[test]
+    fn policy_headers_are_recognised_in_any_spelling() {
+        for yes in [
+            "[policy]",
+            "  [ policy ] # x",
+            "[\"policy\"]",
+            "['policy']",
+            "\u{feff}[policy]",
+            "[[policy]]",
+            "[policy.x]",
+            "policy.max-risk = 1",
+        ] {
+            assert!(looks_like_policy(yes), "{yes}");
+        }
+        for no in [
+            "[policies]",
+            "name = \"policy\"",
+            "# [policy]",
+            "[[prompt]]",
+        ] {
+            assert!(!looks_like_policy(no), "{no}");
+        }
     }
 
     #[test]

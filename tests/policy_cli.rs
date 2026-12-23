@@ -178,6 +178,63 @@ fn generate_never_overwrites_a_policy_it_cannot_read() {
 }
 
 #[test]
+fn every_header_spelling_survives_or_stops_generate() {
+    for header in [
+        "[policy]",
+        "[ policy ]",
+        "[\"policy\"]",
+        "['policy']",
+        "\u{feff}[policy]",
+    ] {
+        let block = format!("{header}\nmax-risk = \"low\"");
+        let bom = header.starts_with('\u{feff}');
+        let dir = project();
+        // A BOM only exists at the start of a file: a policy written before the first generate.
+        let text = if bom {
+            format!("{block}\n")
+        } else {
+            format!("{}\n{block}\n", lock(&dir))
+        };
+        fs::write(dir.path().join("ai.lock"), &text).unwrap();
+        run(&dir, &["generate"]).success();
+        let kept = lock(&dir);
+        assert!(kept.contains("max-risk = \"low\""), "{header}: {kept}");
+
+        let broken = format!("{text}<<<<<<< HEAD\n");
+        fs::write(dir.path().join("ai.lock"), &broken).unwrap();
+        run(&dir, &["generate"])
+            .code(2)
+            .stderr(contains("it is not overwritten"));
+        assert_eq!(lock(&dir), broken, "{header}");
+    }
+}
+
+#[test]
+fn diff_reports_policy_removal_and_changes_as_high() {
+    let dir = project();
+    let bare = lock(&dir);
+    let old = format!("{bare}\n[policy]\nmax-risk = \"low\"\ndenied-models = [\"o1*\"]\n");
+    let weak = format!("{bare}\n[policy]\nmax-risk = \"high\"\n");
+    fs::write(dir.path().join("old.lock"), &old).unwrap();
+    fs::write(dir.path().join("weak.lock"), weak).unwrap();
+    run(&dir, &["diff", "old.lock", "ai.lock"])
+        .success()
+        .stdout(contains("[high] - policy table  [policy] removed"));
+    run(&dir, &["diff", "ai.lock", "old.lock"])
+        .success()
+        .stdout(contains("[high] + policy table"));
+    run(&dir, &["diff", "old.lock", "weak.lock"])
+        .success()
+        .stdout(contains(
+            "[high] ~ policy max-risk\n    \"low\" -> \"high\"",
+        ))
+        .stdout(contains("[high] - policy denied-models"));
+    run(&dir, &["diff", "old.lock", "old.lock"])
+        .success()
+        .stdout(contains("no differences"));
+}
+
+#[test]
 fn init_policy_writes_an_example_once() {
     let dir = project();
     assert!(!lock(&dir).contains("[policy]"));

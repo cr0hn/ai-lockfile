@@ -7,7 +7,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::diff::{Change, ChangeKind, Report, Risk};
+use crate::diff::{Change, ChangeKind, Report, Risk, clean};
 use crate::osv::{self, Outcome};
 use crate::policy::{Location, Violation, locate};
 
@@ -83,10 +83,11 @@ fn relative(path: &Path) -> String {
 
 /// A code span: project text can then neither break a table, add HTML nor mention anyone.
 fn code(s: &str) -> String {
-    let s = s
+    // `\|` in the value would turn the escaped pipe back into a cell separator.
+    let s = clean(s)
         .replace('`', "'")
-        .replace('|', "\\|")
-        .replace(['\n', '\r'], " ");
+        .replace("\\|", "/|")
+        .replace('|', "\\|");
     format!("`{s}`")
 }
 

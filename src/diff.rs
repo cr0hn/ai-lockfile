@@ -535,6 +535,76 @@ fn params(a: Option<&Value>, b: Option<&Value>) -> Vec<String> {
     out
 }
 
+/// Project text made safe for one line of a CI log: control characters are shown as escapes
+/// (`\n`, `\u{1b}`) and `##[`, a GitHub workflow command anywhere in a line, is broken.
+#[must_use]
+pub fn clean(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out.replace("##[", "##\\[")
+}
+
+/// [`clean`] for text of several lines: no line can start a `::` workflow command.
+#[must_use]
+pub fn clean_lines(s: &str) -> String {
+    s.split('\n')
+        .map(|l| {
+            let l = clean(l);
+            if l.trim_start().starts_with("::") {
+                format!("\\{l}")
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Adds the changes of the hand-written `[policy]` table, all high risk: removing or
+/// weakening it removes checks.
+pub fn compare_policy(report: &mut Report, old: Option<&toml::Table>, new: Option<&toml::Table>) {
+    let mut push = |item: &str, kind: ChangeKind, message: String| {
+        let kind_name = serde_json::to_value(kind).expect("kind serializes");
+        report.changes.push(Change {
+            section: "policy".to_owned(),
+            item: item.to_owned(),
+            kind,
+            message,
+            risk: Risk::High,
+            rule: format!("policy-{}", kind_name.as_str().unwrap_or_default()),
+            file: None,
+            needles: vec![],
+        });
+    };
+    let show = |v: &toml::Value| serde_json::to_string(v).expect("TOML serializes");
+    match (old, new) {
+        (Some(_), None) => push("table", ChangeKind::Removed, "[policy] removed".to_owned()),
+        (None, Some(_)) => push("table", ChangeKind::Added, "[policy] added".to_owned()),
+        (Some(a), Some(b)) => {
+            let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+            for k in keys {
+                match (a.get(k), b.get(k)) {
+                    (Some(x), Some(y)) if x != y => push(
+                        k,
+                        ChangeKind::Changed,
+                        format!("{} -> {}", show(x), show(y)),
+                    ),
+                    (Some(x), None) => push(k, ChangeKind::Removed, format!("was {}", show(x))),
+                    (None, Some(y)) => push(k, ChangeKind::Added, show(y)),
+                    _ => {}
+                }
+            }
+        }
+        (None, None) => {}
+    }
+}
+
 /// Renders a report for the terminal.
 #[must_use]
 pub fn render(r: &Report) -> String {
@@ -569,18 +639,15 @@ pub fn render(r: &Report) -> String {
             ChangeKind::Changed => "~",
         };
         let head = (c.section.as_str(), c.item.as_str());
+        let (item, message) = (clean(&c.item), clean(&c.message));
         if c.kind == ChangeKind::Changed {
             if last != Some(head) {
-                let _ = writeln!(s, "[{}] ~ {} {}", c.risk, c.section, c.item);
+                let _ = writeln!(s, "[{}] ~ {} {item}", c.risk, c.section);
                 last = Some(head);
             }
-            let _ = writeln!(s, "    {}", c.message);
+            let _ = writeln!(s, "    {message}");
         } else {
-            let _ = writeln!(
-                s,
-                "[{}] {marker} {} {}  {}",
-                c.risk, c.section, c.item, c.message
-            );
+            let _ = writeln!(s, "[{}] {marker} {} {item}  {message}", c.risk, c.section);
             last = None;
         }
     }
