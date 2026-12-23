@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use crate::lock::{Lock, ModelStatus};
+use crate::lock::{Lock, Mcp, ModelStatus};
 
 /// A policy a build can require.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -69,6 +69,20 @@ pub fn is_pinned_version(v: &str) -> bool {
     EXACT.is_match(v) && !v.split('.').any(|seg| matches!(seg, "x" | "X" | "*"))
 }
 
+enum Pinning {
+    Pinned,
+    Remote,
+    Unpinned,
+}
+
+fn pinning(m: &Mcp) -> Pinning {
+    match (&m.package, &m.version, &m.url) {
+        (Some(_), Some(v), _) if is_pinned_version(v) => Pinning::Pinned,
+        (None, _, Some(_)) => Pinning::Remote,
+        _ => Pinning::Unpinned,
+    }
+}
+
 /// Builds the coverage summary.
 #[must_use]
 pub fn audit(lock: &Lock) -> Audit {
@@ -110,10 +124,10 @@ pub fn audit(lock: &Lock) -> Audit {
     }
     for m in &lock.mcp {
         let label = format!("{} ({})", m.name, m.file);
-        match (&m.package, &m.version, &m.url) {
-            (Some(_), Some(v), _) if is_pinned_version(v) => a.pinned_mcp.push(label),
-            (None, _, Some(_)) => a.remote_mcp.push(label),
-            _ => a.unpinned_mcp.push(label),
+        match pinning(m) {
+            Pinning::Pinned => a.pinned_mcp.push(label),
+            Pinning::Remote => a.remote_mcp.push(label),
+            Pinning::Unpinned => a.unpinned_mcp.push(label),
         }
     }
     a
@@ -132,7 +146,7 @@ pub fn check(lock: &Lock, required: &[Requirement]) -> Vec<String> {
 pub(crate) struct Gap {
     pub rule: &'static str,
     pub message: String,
-    pub at: Option<(String, String)>,
+    pub at: Option<(String, Vec<String>)>,
 }
 
 pub(crate) fn gaps(lock: &Lock, required: &[Requirement]) -> Vec<Gap> {
@@ -156,17 +170,27 @@ pub(crate) fn gaps(lock: &Lock, required: &[Requirement]) -> Vec<Gap> {
                         message: format!("model not pinned: {} {}", m.provider, m.id),
                         at: m.files.first().map(|f| {
                             let needle = m.id.strip_prefix("env:").unwrap_or(&m.id);
-                            (f.clone(), needle.to_owned())
+                            (f.clone(), vec![needle.to_owned()])
                         }),
                     });
                 }
             }
             Requirement::PinnedMcp => {
-                for m in &a.unpinned_mcp {
-                    out.push(plain(
-                        "pinned-mcp",
-                        format!("MCP server without pinned version: {m}"),
-                    ));
+                for m in &lock.mcp {
+                    if matches!(pinning(m), Pinning::Unpinned) {
+                        out.push(Gap {
+                            rule: "pinned-mcp",
+                            message: format!(
+                                "MCP server without pinned version: {} ({})",
+                                m.name, m.file
+                            ),
+                            // The quoted name first: a short name also matches other text.
+                            at: Some((
+                                m.file.clone(),
+                                vec![format!("\"{}\"", m.name), m.name.clone()],
+                            )),
+                        });
+                    }
                 }
             }
             Requirement::ResolvedVersions => {
@@ -244,7 +268,6 @@ a declared guardrail does not prove it runs, and values chosen at runtime are no
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::Mcp;
 
     #[test]
     fn pinned_versions() {

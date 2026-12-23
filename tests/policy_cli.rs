@@ -115,7 +115,7 @@ fn violations_exit_2_with_file_and_line_in_verify_and_audit() {
             ))
             .stderr(contains("denied-models: model gpt-4o is denied"))
             .stderr(contains(
-                "denied-capabilities: tool shell has `exec` [tools.py:5]",
+                "denied-capabilities: tool shell has `exec` [tools.py:6]",
             ))
             .stderr(contains(
                 "allowed-mcp: MCP server github is not allowed [.mcp.json:1]",

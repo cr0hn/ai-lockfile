@@ -98,7 +98,7 @@ fn verify_markdown() {
     assert!(md.starts_with("## ai-lockfile\n"), "{md}");
     assert!(md.contains("| Risk | Change | File |"), "{md}");
     assert!(
-        md.contains("| high | `~ tool tools.py ping` `capabilities: + exec` | `tools.py:5` |"),
+        md.contains("| high | `~ tool tools.py ping` `capabilities: + exec` | `tools.py:6` |"),
         "{md}"
     );
     assert!(md.contains("### Policy violations"), "{md}");
@@ -120,7 +120,7 @@ fn verify_sarif_is_valid_and_located() {
     assert_eq!(exec["level"], "error");
     let at = &exec["locations"][0]["physicalLocation"];
     assert_eq!(at["artifactLocation"]["uri"], "tools.py");
-    assert_eq!(at["region"]["startLine"], 5);
+    assert_eq!(at["region"]["startLine"], 6);
     let denied = find("policy-denied-model");
     let at = &denied["locations"][0]["physicalLocation"];
     assert_eq!(at["artifactLocation"]["uri"], "app.py");
@@ -207,5 +207,117 @@ fn sarif_paths_are_relative_to_the_project_when_run_from_outside() {
             .as_str()
             .unwrap();
         assert!(!uri.starts_with('/') && !uri.contains(':'), "{uri}");
+    }
+}
+
+/// The pull request of the demo: a tool starts a process, the model becomes an alias and an
+/// unpinned MCP server appears, under a strict policy.
+fn demo_pr() -> (TempDir, Value) {
+    const AGENT: &str = "from pathlib import Path\n\nfrom pydantic_ai import Agent\n\nagent = Agent(\"anthropic:claude-sonnet-4-5-20250929\")\n\n\n@agent.tool_plain\ndef read_note(name: str) -> str:\n    \"\"\"Read a note.\"\"\"\n    return Path(name).read_text()\n";
+    const MCP: &str = "{\n  \"mcpServers\": {\n    \"files\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"@modelcontextprotocol/server-filesystem@2.5.0\"]\n    }\n  }\n}\n";
+    let dir = tempfile::tempdir().unwrap();
+    fs::create_dir(dir.path().join("agent")).unwrap();
+    fs::write(dir.path().join("agent/main.py"), AGENT).unwrap();
+    fs::write(dir.path().join(".mcp.json"), MCP).unwrap();
+    run(&dir, &["generate"]).success();
+    let lock = fs::read_to_string(dir.path().join("ai.lock")).unwrap();
+    fs::write(
+        dir.path().join("ai.lock"),
+        format!("{lock}\n[policy]\nrequire = [\"pinned-models\", \"pinned-mcp\"]\ndenied-capabilities = [\"exec\"]\nmax-risk = \"medium\"\n"),
+    )
+    .unwrap();
+    let agent = AGENT
+        .replace("from pathlib", "import subprocess\nfrom pathlib")
+        .replace("anthropic:claude-sonnet-4-5-20250929", "openai:gpt-4o")
+        .replace(
+            "return Path(name).read_text()",
+            "# Risky on purpose.\n    return subprocess.run([\"cat\", name])",
+        );
+    fs::write(dir.path().join("agent/main.py"), agent).unwrap();
+    fs::write(
+        dir.path().join(".mcp.json"),
+        MCP.replace("    }\n  }\n}", "    },\n    \"search\": {\n      \"command\": \"npx\",\n      \"args\": [\"-y\", \"some-server\"]\n    }\n  }\n}"),
+    )
+    .unwrap();
+    let assert = run(&dir, &["verify", "--format", "sarif"]).code(2);
+    let doc = valid_sarif(&assert.get_output().stdout);
+    (dir, doc)
+}
+
+fn results_of<'a>(doc: &'a Value, rule: &str) -> Vec<&'a Value> {
+    doc["runs"][0]["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|r| r["ruleId"] == format!("ai-lockfile/{rule}"))
+        .collect()
+}
+
+fn place(result: &Value) -> (&str, u64) {
+    let at = &result["locations"][0]["physicalLocation"];
+    (
+        at["artifactLocation"]["uri"].as_str().unwrap(),
+        at["region"]["startLine"].as_u64().unwrap(),
+    )
+}
+
+#[test]
+fn capability_alerts_point_at_the_line_that_uses_it() {
+    let (dir, doc) = demo_pr();
+    for rule in ["tool-capability-exec", "policy-denied-capability"] {
+        assert_eq!(
+            place(results_of(&doc, rule)[0]),
+            ("agent/main.py", 13),
+            "{rule}"
+        );
+    }
+    let lock = fs::read_to_string(dir.path().join("ai.lock")).unwrap();
+    run(&dir, &["generate"]).success();
+    let new = fs::read_to_string(dir.path().join("ai.lock")).unwrap();
+    assert!(
+        new.contains("capabilities") && !new.contains("capability"),
+        "{new}{lock}"
+    );
+}
+
+#[test]
+fn pinned_mcp_points_at_the_server_in_its_config() {
+    let (_dir, doc) = demo_pr();
+    assert_eq!(
+        place(results_of(&doc, "policy-pinned-mcp")[0]),
+        (".mcp.json", 7)
+    );
+}
+
+#[test]
+fn one_max_risk_result_and_no_location_prefixes() {
+    let (_dir, doc) = demo_pr();
+    let max = results_of(&doc, "policy-max-risk");
+    assert_eq!(max.len(), 1, "{max:?}");
+    assert_eq!(place(max[0]).0, "ai.lock");
+    let text = max[0]["message"]["text"].as_str().unwrap();
+    assert!(text.contains("tool agent/main.py read_note"), "{text}");
+    assert!(text.contains("; "), "{text}");
+    for r in doc["runs"][0]["results"].as_array().unwrap() {
+        let text = r["message"]["text"].as_str().unwrap();
+        assert!(!text.contains("ai.lock:") && !text.contains(" ["), "{text}");
+    }
+}
+
+#[test]
+fn every_rule_is_described() {
+    let (_dir, doc) = demo_pr();
+    let rules = doc["runs"][0]["tool"]["driver"]["rules"]
+        .as_array()
+        .unwrap();
+    assert_ne!(rules.len(), 0);
+    for r in rules {
+        for field in ["shortDescription", "help"] {
+            assert!(
+                r[field]["text"].as_str().is_some_and(|t| !t.is_empty()),
+                "{r}"
+            );
+        }
+        assert!(r["properties"]["security-severity"].is_string(), "{r}");
     }
 }

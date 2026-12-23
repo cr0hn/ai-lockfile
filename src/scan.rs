@@ -654,8 +654,15 @@ fn source(
             };
             if let Some((name, params, sha256, bodies)) = tool {
                 let bodies = helpers.reachable(bodies);
+                let found = capabilities(rules, &lexed, &bodies, &helpers.aliases, lang);
                 acc.tools.push(Tool {
-                    capabilities: capabilities(rules, &lexed, &bodies, &helpers.aliases, lang),
+                    capabilities: found.keys().cloned().collect(),
+                    // A notebook's extracted code does not share line numbers with its file.
+                    capability_lines: if rel.ends_with(".ipynb") {
+                        BTreeMap::new()
+                    } else {
+                        found
+                    },
                     file: rel.to_owned(),
                     name,
                     rule: t.id.clone(),
@@ -722,22 +729,22 @@ fn source(
 type Found = (String, Vec<String>, String, Vec<Range>);
 type Range = (usize, usize);
 
-/// Capabilities whose patterns match inside `bodies`, outside string literals.
+/// Capabilities whose patterns match inside `bodies`, outside string literals, each with the
+/// 1-based line of its first match.
 fn capabilities(
     rules: &RuleSet,
     lexed: &Lexed,
     bodies: &[Range],
     aliases: &Aliases,
     lang: Language,
-) -> Vec<String> {
+) -> BTreeMap<String, usize> {
     let bodies: Vec<Body> = bodies
         .iter()
         .map(|&range| Body::new(lexed, range, aliases))
         .collect();
-    let mut out: Vec<String> = rules
-        .capabilities
-        .iter()
-        .filter(|c| {
+    let mut out = BTreeMap::new();
+    for c in &rules.capabilities {
+        let at = {
             let (patterns, requires) = if lang == Language::Python {
                 (&c.python, &c.requires_python)
             } else {
@@ -748,25 +755,27 @@ fn capabilities(
                     .find_iter(&lexed.code)
                     .any(|m| !in_literal(lexed, m.start()))
             {
-                return false;
+                continue;
             }
-            bodies.iter().any(|body| {
-                patterns.iter().any(|re| {
-                    re.find_iter(&body.text).any(|m| {
+            bodies.iter().find_map(|body| {
+                patterns.iter().find_map(|re| {
+                    re.find_iter(&body.text).find_map(|m| {
                         // A pattern may consume the character before the call: judge the call.
                         let word = m
                             .as_str()
                             .find(|ch: char| ch.is_alphanumeric() || matches!(ch, '.' | '_'))
                             .unwrap_or(0);
-                        !in_literal(lexed, body.original(m.start() + word))
+                        let at = body.original(m.start() + word);
+                        (!in_literal(lexed, at)).then_some(at)
                     })
                 })
             })
-        })
-        .map(|c| c.name.clone())
-        .collect();
-    out.sort();
-    out.dedup();
+        };
+        if let Some(at) = at {
+            let line = lexed.code[..at].matches('\n').count() + 1;
+            out.entry(c.name.clone()).or_insert(line);
+        }
+    }
     out
 }
 
@@ -2845,9 +2854,14 @@ fn assemble(mut acc: Acc, rules: &RuleSet) -> Lock {
                 caps.extend(t.capabilities.iter().cloned());
                 caps.sort();
                 caps.dedup();
+                let mut lines = std::mem::take(&mut kept.capability_lines);
+                for (capability, line) in &t.capability_lines {
+                    lines.entry(capability.clone()).or_insert(*line);
+                }
                 if t.params.len() > kept.params.len() {
                     *kept = t;
                 }
+                kept.capability_lines = lines;
                 kept.capabilities = caps;
             }
             std::collections::btree_map::Entry::Vacant(e) => {

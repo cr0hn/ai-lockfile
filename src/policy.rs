@@ -12,7 +12,7 @@ use crate::diff::{Report, Risk};
 use crate::error::{Error, Result};
 use crate::lock::Lock;
 
-const CAPABILITIES: &[&str] = &[
+pub(crate) const CAPABILITIES: &[&str] = &[
     "env", "eval", "exec", "fs-read", "fs-write", "network", "sql",
 ];
 
@@ -79,6 +79,8 @@ pub struct Violation {
     pub rule: &'static str,
     /// Full explanation, with `file:line` where known.
     pub message: String,
+    /// `message` without its `file:line` parts, for reports that carry the location apart.
+    pub summary: String,
     /// Where in the project it was found.
     pub source: Option<Location>,
     /// Line of the `[policy]` key, for rules written in the lockfile.
@@ -348,12 +350,13 @@ pub fn evaluate(
     let mut out: Vec<Violation> = audit::gaps(lock, &all.into_iter().collect::<Vec<_>>())
         .into_iter()
         .map(|g| {
-            let source = g.at.map(|(file, needle)| locate(root, &file, &[needle]));
+            let source = g.at.map(|(file, needles)| locate(root, &file, &needles));
             Violation {
                 rule: g.rule,
                 message: source
                     .as_ref()
                     .map_or_else(|| g.message.clone(), |at| format!("{} [{at}]", g.message)),
+                summary: g.message,
                 source,
                 policy_line: None,
             }
@@ -370,6 +373,12 @@ pub fn evaluate(
         out.push(Violation {
             rule,
             message: format!("{origin}:{line}: {key}: {what}{at}"),
+            // All `max-risk` changes are reported as one result, under one `max-risk:`.
+            summary: if rule == "max-risk" {
+                what
+            } else {
+                format!("{key}: {what}")
+            },
             source,
             policy_line: Some(line),
         });
@@ -415,7 +424,13 @@ pub fn evaluate(
     for t in &lock.tools {
         for c in &t.capabilities {
             if p.denied_capabilities.contains(c) {
-                let at = locate(root, &t.file, &[format!("def {}", t.name), t.name.clone()]);
+                let at = match t.capability_lines.get(c) {
+                    Some(&line) => Location {
+                        file: t.file.clone(),
+                        line: Some(line),
+                    },
+                    None => locate(root, &t.file, &[format!("def {}", t.name), t.name.clone()]),
+                };
                 fail(
                     "denied-capability",
                     "denied-capabilities",
@@ -503,6 +518,7 @@ mod tests {
                 rule: "r".into(),
                 params: vec![],
                 capabilities: vec!["exec".into()],
+                capability_lines: std::collections::BTreeMap::new(),
                 sha256: "x".into(),
             }],
             mcp: vec![Mcp {

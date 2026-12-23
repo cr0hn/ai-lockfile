@@ -193,8 +193,16 @@ SARIF 2.1.0, one result per message:
 | `ai-lockfile/osv-vulnerability` | `error` |
 | `ai-lockfile/rules-changed` | `warning` |
 
-A removed item, `max-risk` and `rules-changed` point at the lockfile. A line is given when the
-item's text is found in its file; `diff OLD NEW` gives no source lines.
+A removed item, `max-risk` and `rules-changed` point at the lockfile. There is one `max-risk`
+result, at its `[policy]` line, listing every change above the limit. A gained or denied capability
+points at the line where it was detected (in a notebook, at the tool), `pinned-mcp` at the server in
+its config file. A line is given when it is known or the item's text is found in its file;
+`diff OLD NEW` gives no source lines. Messages do not repeat the location.
+
+Each rule has `name`, `shortDescription`, `fullDescription`, `help` (text and markdown), `helpUri`
+and the tags `security`, `ai`, `supply-chain`. `security-severity` follows the highest level among
+the rule's results in that run: `8.0` for `error`, `5.0` for `warning`, `2.0` for `note`. The line
+where a capability was detected is never written to `ai.lock`.
 
 ## OSV
 

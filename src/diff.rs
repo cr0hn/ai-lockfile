@@ -104,6 +104,9 @@ pub struct Change {
     /// Texts that find the item's line in `file`.
     #[serde(skip)]
     pub needles: Vec<String>,
+    /// Exact line in `file`, when the scan knows it (a gained capability).
+    #[serde(skip)]
+    pub line: Option<usize>,
 }
 
 /// Where an item lives: its file and what to look for in it.
@@ -157,7 +160,7 @@ pub struct Report {
 }
 
 /// Fields that identify an item in each section; the rest are compared.
-const SECTIONS: &[(&str, &[&str])] = &[
+pub(crate) const SECTIONS: &[(&str, &[&str])] = &[
     ("component", &["ecosystem", "id"]),
     ("model", &["provider", "id", "via"]),
     ("guardrail", &["id", "identifier"]),
@@ -196,6 +199,11 @@ fn key_of(item: &Map<String, Value>, keys: &[&str]) -> String {
         .join(" ")
 }
 
+/// The key `SECTIONS` gives a tool.
+fn key_of_tool(t: &crate::lock::Tool) -> String {
+    format!("{} {}", t.file, t.name)
+}
+
 /// Compares `old` (committed) with `new` (current or proposed).
 #[must_use]
 pub fn compare(old: &Lock, new: &Lock) -> Report {
@@ -232,8 +240,17 @@ pub fn compare(old: &Lock, new: &Lock) -> Report {
                 .cloned()
                 .collect();
             let push = |report: &mut Report, kind, message: String| {
+                let rule = rule_id(section, kind, &message, &gained);
+                let line: Option<usize> = rule.strip_prefix("tool-capability-").and_then(|c| {
+                    new.tools
+                        .iter()
+                        .find(|t| key_of_tool(t) == *k)
+                        .and_then(|t| t.capability_lines.get(c))
+                        .copied()
+                });
                 report.changes.push(Change {
-                    rule: rule_id(section, kind, &message, &gained),
+                    rule,
+                    line,
                     file: file.clone(),
                     needles: needles.clone(),
                     section: (*section).to_owned(),
@@ -580,6 +597,7 @@ pub fn compare_policy(report: &mut Report, old: Option<&toml::Table>, new: Optio
             rule: format!("policy-{}", kind_name.as_str().unwrap_or_default()),
             file: None,
             needles: vec![],
+            line: None,
         });
     };
     let show = |v: &toml::Value| serde_json::to_string(v).expect("TOML serializes");
@@ -698,6 +716,7 @@ mod tests {
                 rule: "r".into(),
                 params: params.iter().map(|s| (*s).to_owned()).collect(),
                 capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+                capability_lines: std::collections::BTreeMap::new(),
                 sha256: "x".into(),
             }],
             ..Lock::default()
@@ -854,6 +873,7 @@ mod tests {
             rule: "r".into(),
             params: p.iter().map(|s| (*s).to_owned()).collect(),
             capabilities: vec![],
+            capability_lines: std::collections::BTreeMap::new(),
             sha256: "x".into(),
         };
         let gr = |v: &str| Guardrail {

@@ -32,6 +32,10 @@ impl Input<'_> {
     /// Where a change is: in the project, or in the lockfile when the item is gone.
     fn of_change(&self, c: &Change) -> Location {
         match &c.file {
+            Some(f) if self.root.is_some() && c.line.is_some() => self.in_root(Location {
+                file: f.clone(),
+                line: c.line,
+            }),
             Some(f) => match self.root {
                 Some(root) => self.in_root(locate(root, f, &c.needles)),
                 None => Location {
@@ -208,6 +212,237 @@ fn result(rule: &str, risk: Risk, message: &str, at: &Location) -> Value {
     })
 }
 
+const DRIFT: &str = "If the change is intended, run `ai-lockfile generate`, review the diff of ai.lock and commit it. If not, revert it.";
+const ENFORCED: &str = "Change the code or configuration so that it meets the rule, or change `[policy]` in ai.lock through review. `ai-lockfile generate` keeps the policy and does not silence this.";
+
+/// What Code Scanning shows for a rule: id (`*` stands for a suffix), title, why it matters
+/// for an AI agent, how to fix or accept it, anchor in `docs/format.md`.
+const RULES: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "component-*",
+        "AI dependency changed",
+        "SDKs and frameworks decide how the agent talks to models and runs tools.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "model-*",
+        "AI model changed",
+        "Another model, or an alias the provider can repoint, changes how the agent behaves and where its data goes.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "guardrail-*",
+        "Guardrail changed",
+        "Guardrails limit what goes into and comes out of the model; removing or downgrading one removes a protection.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "setting-*",
+        "AI setting changed",
+        "Endpoints and client settings decide where prompts and data are sent.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "env-*",
+        "Provider environment variable changed",
+        "A new variable can mean a new provider or credential.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "tool-*",
+        "Agent tool changed",
+        "The model decides when to call a tool and with which arguments, so prompt injection reaches whatever the tool does.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "mcp-*",
+        "MCP server changed",
+        "An MCP server gives the agent tools and text from outside the project; an unpinned or remote one can change without a commit.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "prompt-*",
+        "Prompt changed",
+        "Prompts are the instructions the model follows.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "file-*",
+        "AI file changed",
+        "Instructions, skills and agent configuration steer what an agent does.",
+        DRIFT,
+        "risk-levels",
+    ),
+    (
+        "policy-*",
+        "Policy changed",
+        "Weakening or removing `[policy]` removes checks.",
+        "Review the change of `[policy]` as you would review a security control.",
+        "policy",
+    ),
+    (
+        "tool-capability-*",
+        "Agent tool gained a capability",
+        "Whoever can steer the model, for instance through prompt injection, can use this capability through the tool.",
+        DRIFT,
+        "tool-capabilities",
+    ),
+    (
+        "policy-pinned-models",
+        "Model not pinned",
+        "The provider can change what an alias or a runtime value serves.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-pinned-mcp",
+        "MCP server version not pinned",
+        "Every launch can download different code and run it with the agent's access.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-resolved-versions",
+        "Component without a locked version",
+        "Without a lockfile version the next install can bring different code.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-guardrails",
+        "No guardrail detected",
+        "Nothing visible limits what goes into or comes out of the model.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-allowed-provider",
+        "Provider not allowed",
+        "Prompts and data would reach a provider the project has not approved.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-allowed-model",
+        "Model not allowed",
+        "The model is outside the approved list.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-denied-model",
+        "Model denied",
+        "The project forbids this model.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-denied-capability",
+        "Tool capability denied",
+        "The project forbids tools the model can use this way.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-allowed-mcp",
+        "MCP server not allowed",
+        "The server is outside the approved list.",
+        ENFORCED,
+        "policy",
+    ),
+    (
+        "policy-max-risk",
+        "Changes above the allowed risk",
+        "The project requires changes this risky to be accepted explicitly.",
+        DRIFT,
+        "policy",
+    ),
+    (
+        "osv-vulnerability",
+        "Known vulnerability in an AI package",
+        "A published advisory affects a version the agent uses.",
+        "Upgrade to a fixed version, then run `ai-lockfile generate` and commit ai.lock.",
+        "osv",
+    ),
+    (
+        "rules-changed",
+        "Detection rules changed",
+        "A different ai-lockfile version wrote the lock, so it may miss or misreport things.",
+        "Run `ai-lockfile generate` with the version CI uses and commit ai.lock.",
+        "reports",
+    ),
+];
+
+/// The SARIF rule of `id` (`ai-lockfile/...`); its severity is the worst among `results`.
+fn rule(id: &str, results: &[Value]) -> Value {
+    let short_id = id.trim_start_matches("ai-lockfile/");
+    let exact = RULES.iter().find(|r| r.0 == short_id).map(|r| (r, ""));
+    let found = exact.or_else(|| {
+        RULES.iter().find_map(|r| {
+            let suffix = short_id.strip_prefix(r.0.strip_suffix('*')?)?;
+            let kind = ["added", "removed", "changed"].contains(&suffix);
+            (kind || r.0 == "tool-capability-*").then_some((r, suffix))
+        })
+    });
+    let Some((&(_, title, why, fix, anchor), suffix)) = found else {
+        return json!({"id": id});
+    };
+    let title = if suffix.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title}: {suffix}")
+    };
+    let name: String = short_id
+        .split('-')
+        .flat_map(|w| {
+            let mut c = w.chars();
+            c.next()
+                .map(|f| f.to_ascii_uppercase())
+                .into_iter()
+                .chain(c)
+        })
+        .collect();
+    let levels: Vec<&str> = results
+        .iter()
+        .filter(|r| r["ruleId"] == id)
+        .filter_map(|r| r["level"].as_str())
+        .collect();
+    let severity = if levels.contains(&"error") {
+        "8.0"
+    } else if levels.contains(&"warning") {
+        "5.0"
+    } else {
+        "2.0"
+    };
+    let uri = format!(
+        "{}/blob/master/docs/format.md#{anchor}",
+        env!("CARGO_PKG_REPOSITORY")
+    );
+    json!({
+        "id": id,
+        "name": name,
+        "shortDescription": {"text": title},
+        "fullDescription": {"text": why},
+        "help": {
+            "text": format!("{title}\n\nWhy it matters: {why}\n\nWhat to do: {fix}\n\n{uri}"),
+            "markdown": format!("**{title}**\n\n**Why it matters:** {why}\n\n**What to do:** {fix}\n\n[Documentation]({uri})"),
+        },
+        "helpUri": uri,
+        "properties": {
+            "tags": ["security", "ai", "supply-chain"],
+            "security-severity": severity,
+        },
+    })
+}
+
 /// SARIF 2.1.0.
 #[must_use]
 pub fn sarif(input: &Input) -> Value {
@@ -228,12 +463,23 @@ pub fn sarif(input: &Input) -> Value {
             &input.of_change(c),
         ));
     }
-    for v in input.violations {
+    let (max_risk, others): (Vec<&Violation>, Vec<&Violation>) =
+        input.violations.iter().partition(|v| v.rule == "max-risk");
+    for v in others {
         results.push(result(
             &format!("policy-{}", v.rule),
             Risk::High,
-            &v.message,
+            &v.summary,
             &input.of_violation(v),
+        ));
+    }
+    if let Some(first) = max_risk.first() {
+        let changes: Vec<&str> = max_risk.iter().map(|v| v.summary.as_str()).collect();
+        results.push(result(
+            "policy-max-risk",
+            Risk::High,
+            &format!("max-risk: {}", changes.join("; ")),
+            &input.of_violation(first),
         ));
     }
     for v in input.osv.iter().flat_map(|o| &o.vulnerabilities) {
@@ -256,7 +502,7 @@ pub fn sarif(input: &Input) -> Value {
         .iter()
         .filter_map(|r| r["ruleId"].as_str())
         .collect();
-    let rules: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+    let rules: Vec<Value> = ids.iter().map(|id| rule(id, &results)).collect();
     json!({
         "$schema": SCHEMA,
         "version": "2.1.0",
@@ -287,6 +533,7 @@ mod tests {
             rule: rule.into(),
             file: Some("my dir/a.py".into()),
             needles: vec![],
+            line: None,
         }
     }
 
@@ -307,6 +554,7 @@ mod tests {
         let violations = [Violation {
             rule: "denied-model",
             message: "ai.lock:4: denied-models: model o1 is denied".into(),
+            summary: "denied-models: model o1 is denied".into(),
             source: None,
             policy_line: Some(4),
         }];
@@ -382,5 +630,65 @@ mod tests {
                 .len(),
             4
         );
+    }
+
+    #[test]
+    fn every_rule_id_has_metadata() {
+        let mut ids = vec!["osv-vulnerability".to_owned(), "rules-changed".to_owned()];
+        let sections = crate::diff::SECTIONS.iter().map(|s| s.0).chain(["policy"]);
+        for section in sections {
+            ids.extend(["added", "removed", "changed"].map(|k| format!("{section}-{k}")));
+        }
+        ids.extend(
+            crate::policy::CAPABILITIES
+                .iter()
+                .map(|c| format!("tool-capability-{c}")),
+        );
+        ids.extend(
+            [
+                "pinned-models",
+                "pinned-mcp",
+                "resolved-versions",
+                "guardrails",
+                "allowed-provider",
+                "allowed-model",
+                "denied-model",
+                "denied-capability",
+                "allowed-mcp",
+                "max-risk",
+            ]
+            .map(|r| format!("policy-{r}")),
+        );
+        for id in ids {
+            let r = rule(&format!("ai-lockfile/{id}"), &[]);
+            for field in ["shortDescription", "fullDescription", "help"] {
+                assert!(
+                    r[field]["text"].as_str().is_some_and(|t| !t.is_empty()),
+                    "{id}: {field}"
+                );
+            }
+        }
+        let r = rule("ai-lockfile/tool-capability-fs-write", &[]);
+        assert_eq!(r["name"], "ToolCapabilityFsWrite");
+    }
+
+    #[test]
+    fn a_gained_capability_is_located_where_it_was_detected() {
+        let mut c = change(
+            Risk::High,
+            "tool-capability-exec",
+            "b",
+            "capabilities: + exec",
+        );
+        c.line = Some(7);
+        let diff = Report::default();
+        let input = Input {
+            diff: &diff,
+            violations: &[],
+            osv: None,
+            lock: Path::new("ai.lock"),
+            root: Some(Path::new(".")),
+        };
+        assert_eq!(input.of_change(&c).to_string(), "my dir/a.py:7");
     }
 }

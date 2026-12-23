@@ -1,5 +1,6 @@
 //! `ai.lock`: the lockfile format, its canonical serialization and atomic writing.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write as _;
 use std::path::Path;
@@ -182,6 +183,9 @@ pub struct Tool {
     /// What the implementation can do (`exec`, `network`...), sorted; see `docs/format.md`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub capabilities: Vec<String>,
+    /// Line where each capability was detected: for reports only, never written to the lock.
+    #[serde(skip)]
+    pub capability_lines: BTreeMap<String, usize>,
     /// SHA-256 of the declaration (decorator, signature and docstring; or description and schema),
     /// combined with the capabilities when there are any.
     pub sha256: String,
