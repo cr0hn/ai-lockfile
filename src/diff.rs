@@ -3,10 +3,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::lock::Lock;
+use crate::audit::is_pinned_version;
+use crate::lock::{Lock, ModelStatus};
 
 /// Kind of change.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -21,6 +22,66 @@ pub enum ChangeKind {
     Changed,
 }
 
+/// How much attention a change deserves. Informative: exit codes do not depend on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Risk {
+    /// Versions, settings, names.
+    Low,
+    /// Behaviour changes worth a look.
+    Medium,
+    /// Widens what the project can do or weakens a protection.
+    High,
+}
+
+impl std::fmt::Display for Risk {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        })
+    }
+}
+
+/// The classification (documented in `docs/format.md`). An item takes the highest risk of
+/// the events [`events`] finds in it.
+const RISKS: &[(&str, Risk)] = &[
+    ("guardrail-removed", Risk::High),
+    ("guardrail-downgraded", Risk::High),
+    ("mcp-new-remote", Risk::High),
+    ("mcp-new-unpinned", Risk::High),
+    ("tool-gains-dangerous", Risk::High),
+    ("model-unpinned", Risk::High),
+    ("new-provider", Risk::High),
+    ("model-added-or-changed", Risk::Medium),
+    ("tool-added-removed-or-changed", Risk::Medium),
+    ("mcp-added-removed-or-changed", Risk::Medium),
+    ("instructions-changed", Risk::Medium),
+    ("guardrail-changed", Risk::Medium),
+    ("guardrail-added", Risk::Low),
+    ("model-removed", Risk::Low),
+    ("component", Risk::Low),
+    ("setting", Risk::Low),
+    ("env", Risk::Low),
+    ("other-file", Risk::Low),
+];
+
+/// Capabilities that make a tool high risk when it gains them.
+const DANGEROUS: &[&str] = &["eval", "exec", "fs-write"];
+
+/// Package launchers: a server started by one without a version is unpinned.
+const LAUNCHERS: &[&str] = &["bunx", "docker", "npx", "pipx", "pnpm", "uvx", "yarn"];
+
+/// File kinds whose content is read by a model.
+const INSTRUCTIONS: &[&str] = &[
+    "agent-instructions",
+    "command",
+    "prompt",
+    "skill",
+    "subagent",
+];
+
 /// One difference.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
@@ -32,6 +93,8 @@ pub struct Change {
     pub kind: ChangeKind,
     /// Explanation (`version: "2" -> "3"`, `prioridad changed from optional to required`).
     pub message: String,
+    /// Risk of the whole item.
+    pub risk: Risk,
 }
 
 /// Result of a comparison.
@@ -90,6 +153,7 @@ pub fn compare(old: &Lock, new: &Lock) -> Report {
         rules_changed: old.rules != new.rules,
         changes: vec![],
     };
+    let context = Context::new(old, new);
     for (section, keys) in SECTIONS {
         // Prompts share a key when a file has several of the same kind: compare as groups.
         let group = |lock: &Lock| {
@@ -102,12 +166,19 @@ pub fn compare(old: &Lock, new: &Lock) -> Report {
         let (a, b) = (group(old), group(new));
         let all: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
         for k in all {
+            let slice = |v: Option<&Vec<Map<String, Value>>>| v.cloned().unwrap_or_default();
+            let risk = events(section, &slice(a.get(k)), &slice(b.get(k)), &context)
+                .iter()
+                .filter_map(|e| RISKS.iter().find(|(n, _)| n == e).map(|(_, r)| *r))
+                .max()
+                .unwrap_or(Risk::Medium);
             let push = |report: &mut Report, kind, message: String| {
                 report.changes.push(Change {
                     section: (*section).to_owned(),
                     item: k.clone(),
                     kind,
                     message,
+                    risk,
                 });
             };
             match (a.get(k), b.get(k)) {
@@ -133,6 +204,167 @@ pub fn compare(old: &Lock, new: &Lock) -> Report {
         }
     }
     report
+}
+
+fn text<'a>(item: &'a Map<String, Value>, field: &str) -> &'a str {
+    item.get(field).and_then(Value::as_str).unwrap_or_default()
+}
+
+fn set(items: &[Map<String, Value>], field: &str) -> BTreeSet<String> {
+    items
+        .iter()
+        .filter_map(|i| i.get(field)?.as_array())
+        .flatten()
+        .map(label)
+        .collect()
+}
+
+/// What the classification needs to know about the two locks as a whole.
+struct Context {
+    /// Providers the old lock already had.
+    providers: BTreeSet<String>,
+    /// Files where a pinned model is no longer used.
+    unpinned_files: BTreeSet<String>,
+}
+
+impl Context {
+    fn new(old: &Lock, new: &Lock) -> Self {
+        let providers = SECTIONS
+            .iter()
+            .flat_map(|(section, _)| items(old, section))
+            .filter_map(|i| i.get("provider").map(label))
+            .collect();
+        let mut unpinned_files = BTreeSet::new();
+        for m in &old.models {
+            if m.status != ModelStatus::Pinned {
+                continue;
+            }
+            let kept: BTreeSet<&String> = new
+                .models
+                .iter()
+                .filter(|n| (&n.provider, &n.id, &n.via) == (&m.provider, &m.id, &m.via))
+                .flat_map(|n| &n.files)
+                .collect();
+            unpinned_files.extend(m.files.iter().filter(|f| !kept.contains(f)).cloned());
+        }
+        Self {
+            providers,
+            unpinned_files,
+        }
+    }
+}
+
+fn mcp_remote(m: &Map<String, Value>) -> bool {
+    m.contains_key("url") || matches!(text(m, "transport"), "http" | "sse" | "streamable-http")
+}
+
+fn mcp_unpinned(m: &Map<String, Value>) -> bool {
+    let program = text(m, "command").split_whitespace().next().unwrap_or("");
+    let program = program.rsplit(['/', '\\']).next().unwrap_or("");
+    let launched = m.contains_key("package") || LAUNCHERS.contains(&program);
+    !mcp_remote(m) && launched && !is_pinned_version(text(m, "version"))
+}
+
+/// Orders guardrail versions: absent or `DRAFT` below any number; other names do not compare.
+fn lowest_version(items: &[Map<String, Value>]) -> Option<u64> {
+    items
+        .iter()
+        .filter_map(|i| match text(i, "version") {
+            "" | "DRAFT" => Some(0),
+            v => v.parse::<u64>().ok().map(|n| n + 1),
+        })
+        .min()
+}
+
+/// The events of one item; `old` is empty when it was added, `new` when it was removed.
+fn events(
+    section: &str,
+    old: &[Map<String, Value>],
+    new: &[Map<String, Value>],
+    context: &Context,
+) -> Vec<&'static str> {
+    if old == new {
+        return vec![];
+    }
+    let (added, removed) = (old.is_empty(), new.is_empty());
+    let mut out = Vec::new();
+    if new.iter().any(|i| {
+        let p = text(i, "provider");
+        !p.is_empty() && p != "unknown" && !context.providers.contains(p)
+    }) {
+        out.push("new-provider");
+    }
+    let event = match section {
+        "guardrail" if removed => "guardrail-removed",
+        "guardrail" if added => "guardrail-added",
+        "guardrail" if !set(old, "files").is_subset(&set(new, "files")) => "guardrail-removed",
+        "guardrail"
+            if lowest_version(new)
+                .zip(lowest_version(old))
+                .is_some_and(|(n, o)| n < o) =>
+        {
+            "guardrail-downgraded"
+        }
+        "guardrail" => "guardrail-changed",
+        "component" if removed && old.iter().any(|i| text(i, "kind") == "guardrail") => {
+            "guardrail-removed"
+        }
+        "component" => "component",
+        "model" if removed => "model-removed",
+        "model" => {
+            let loose = new.iter().any(|m| text(m, "status") != "pinned");
+            let was_pinned = old.iter().any(|m| text(m, "status") == "pinned");
+            let took_over = added && !set(new, "files").is_disjoint(&context.unpinned_files);
+            if loose && (was_pinned || took_over) {
+                "model-unpinned"
+            } else {
+                "model-added-or-changed"
+            }
+        }
+        "tool" => {
+            let had = set(old, "capabilities");
+            if set(new, "capabilities")
+                .difference(&had)
+                .any(|c| DANGEROUS.contains(&c.as_str()))
+            {
+                out.push("tool-gains-dangerous");
+            }
+            "tool-added-removed-or-changed"
+        }
+        "mcp" => {
+            for n in new {
+                // A server already remote or unpinned is not "new" unless what runs changed.
+                let moved = |bad: fn(&Map<String, Value>) -> bool| {
+                    bad(n)
+                        && !old.iter().any(|o| {
+                            bad(o)
+                                && ["url", "command", "package"]
+                                    .iter()
+                                    .all(|f| o.get(*f) == n.get(*f))
+                        })
+                };
+                if moved(mcp_remote) {
+                    out.push("mcp-new-remote");
+                }
+                if moved(mcp_unpinned) {
+                    out.push("mcp-new-unpinned");
+                }
+            }
+            "mcp-added-removed-or-changed"
+        }
+        "prompt" => "instructions-changed",
+        "file" => match text(new.first().unwrap_or_else(|| &old[0]), "kind") {
+            "guardrail-config" if removed => "guardrail-removed",
+            "guardrail-config" if added => "guardrail-added",
+            "guardrail-config" => "guardrail-changed",
+            k if INSTRUCTIONS.contains(&k) => "instructions-changed",
+            _ => "other-file",
+        },
+        "env" => "env",
+        _ => "setting",
+    };
+    out.push(event);
+    out
 }
 
 fn summary(item: &Map<String, Value>, keys: &[&str]) -> String {
@@ -250,6 +482,23 @@ pub fn render(r: &Report) -> String {
             "Detection rules changed (different ai-lockfile version): regenerate to adopt them.\n",
         );
     }
+    let items: BTreeMap<(&str, &str), Risk> = r
+        .changes
+        .iter()
+        .map(|c| ((c.section.as_str(), c.item.as_str()), c.risk))
+        .collect();
+    if !items.is_empty() {
+        let n = |risk| items.values().filter(|r| **r == risk).count();
+        let _ = writeln!(
+            s,
+            "{} change{}: {} high, {} medium, {} low",
+            items.len(),
+            if items.len() == 1 { "" } else { "s" },
+            n(Risk::High),
+            n(Risk::Medium),
+            n(Risk::Low)
+        );
+    }
     let mut last: Option<(&str, &str)> = None;
     for c in &r.changes {
         let marker = match c.kind {
@@ -260,12 +509,16 @@ pub fn render(r: &Report) -> String {
         let head = (c.section.as_str(), c.item.as_str());
         if c.kind == ChangeKind::Changed {
             if last != Some(head) {
-                let _ = writeln!(s, "~ {} {}", c.section, c.item);
+                let _ = writeln!(s, "[{}] ~ {} {}", c.risk, c.section, c.item);
                 last = Some(head);
             }
             let _ = writeln!(s, "    {}", c.message);
         } else {
-            let _ = writeln!(s, "{marker} {} {}  {}", c.section, c.item, c.message);
+            let _ = writeln!(
+                s,
+                "[{}] {marker} {} {}  {}",
+                c.risk, c.section, c.item, c.message
+            );
             last = None;
         }
     }
@@ -275,7 +528,194 @@ pub fn render(r: &Report) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lock::{Guardrail, Tool};
+    use crate::lock::{AiFile, Guardrail, Mcp, Model, Setting, Tool};
+
+    fn model(id: &str, status: ModelStatus, file: &str) -> Model {
+        Model {
+            provider: "openai".into(),
+            id: id.into(),
+            status,
+            version: None,
+            via: None,
+            files: vec![file.into()],
+        }
+    }
+
+    fn mcp(command: Option<&str>, version: Option<&str>, url: Option<&str>) -> Mcp {
+        Mcp {
+            file: ".mcp.json".into(),
+            name: "s".into(),
+            transport: None,
+            command: command.map(Into::into),
+            url: url.map(Into::into),
+            package: command.map(|_| "pkg".into()),
+            version: version.map(Into::into),
+            env: vec![],
+        }
+    }
+
+    /// Highest risk between two locks built from JSON-like pieces.
+    fn worst(old: &Lock, new: &Lock) -> Option<Risk> {
+        compare(old, new).changes.iter().map(|c| c.risk).max()
+    }
+
+    #[test]
+    fn classification_table() {
+        use ModelStatus::{Alias, Dynamic, Pinned};
+        let tool = |caps: &[&str], params: &[&str]| Lock {
+            tools: vec![Tool {
+                file: "a.py".into(),
+                name: "t".into(),
+                rule: "r".into(),
+                params: params.iter().map(|s| (*s).to_owned()).collect(),
+                capabilities: caps.iter().map(|s| (*s).to_owned()).collect(),
+                sha256: "x".into(),
+            }],
+            ..Lock::default()
+        };
+        let guard = |version: &str| Lock {
+            guardrails: vec![Guardrail {
+                id: "g".into(),
+                name: "G".into(),
+                identifier: None,
+                version: Some(version.into()),
+                files: vec!["a.py".into()],
+            }],
+            ..Lock::default()
+        };
+        let models = |m: Vec<Model>| Lock {
+            models: m,
+            ..Lock::default()
+        };
+        let servers = |m: Mcp| Lock {
+            mcp: vec![m],
+            ..Lock::default()
+        };
+        let file = |kind: &str, sha256: &str| Lock {
+            files: vec![AiFile {
+                path: "f".into(),
+                kind: kind.into(),
+                sha256: sha256.into(),
+            }],
+            ..Lock::default()
+        };
+        let setting = |value: &str| Lock {
+            settings: vec![Setting {
+                kind: "parameter".into(),
+                name: "temperature".into(),
+                value: value.into(),
+                provider: None,
+                files: vec!["a.py".into()],
+            }],
+            ..Lock::default()
+        };
+        let none = Lock::default;
+        let base = || model("gpt-4o-2024-08-06", Pinned, "a.py");
+        let other = || model("o1-2024-12-17", Pinned, "b.py");
+        let remote = || servers(mcp(None, None, Some("https://h/sse")));
+        let cases = [
+            ("guardrail removed", guard("2"), none(), Risk::High),
+            ("guardrail downgraded", guard("2"), guard("1"), Risk::High),
+            ("guardrail to draft", guard("2"), guard("DRAFT"), Risk::High),
+            ("guardrail upgraded", guard("2"), guard("3"), Risk::Medium),
+            ("guardrail added", none(), guard("1"), Risk::Low),
+            ("remote mcp", none(), remote(), Risk::High),
+            (
+                "unpinned mcp",
+                none(),
+                servers(mcp(Some("npx pkg"), None, None)),
+                Risk::High,
+            ),
+            (
+                "pinned mcp",
+                none(),
+                servers(mcp(Some("npx pkg@1.0.0"), Some("1.0.0"), None)),
+                Risk::Medium,
+            ),
+            (
+                "mcp version",
+                servers(mcp(Some("npx pkg@1.0.0"), Some("1.0.0"), None)),
+                servers(mcp(Some("npx pkg@1.1.0"), Some("1.1.0"), None)),
+                Risk::Medium,
+            ),
+            (
+                "mcp unpinned later",
+                servers(mcp(Some("npx pkg@1.0.0"), Some("1.0.0"), None)),
+                servers(mcp(Some("npx pkg"), None, None)),
+                Risk::High,
+            ),
+            ("mcp removed", remote(), none(), Risk::Medium),
+            ("new tool", none(), tool(&[], &[]), Risk::Medium),
+            ("new exec tool", none(), tool(&["exec"], &[]), Risk::High),
+            (
+                "gains eval",
+                tool(&[], &[]),
+                tool(&["eval"], &[]),
+                Risk::High,
+            ),
+            (
+                "gains fs-write",
+                tool(&[], &[]),
+                tool(&["fs-write"], &[]),
+                Risk::High,
+            ),
+            (
+                "gains network sql env",
+                tool(&[], &[]),
+                tool(&["env", "network", "sql"], &[]),
+                Risk::Medium,
+            ),
+            ("param", tool(&[], &["a"]), tool(&[], &["b"]), Risk::Medium),
+            ("tool removed", tool(&["exec"], &[]), none(), Risk::Medium),
+            ("new provider", none(), models(vec![base()]), Risk::High),
+            (
+                "new model",
+                models(vec![other()]),
+                models(vec![other(), base()]),
+                Risk::Medium,
+            ),
+            (
+                "pinned to alias",
+                models(vec![base()]),
+                models(vec![model("gpt-4o", Alias, "a.py")]),
+                Risk::High,
+            ),
+            (
+                "pinned to dynamic",
+                models(vec![base()]),
+                models(vec![model("env:M", Dynamic, "a.py")]),
+                Risk::High,
+            ),
+            (
+                "alias elsewhere",
+                models(vec![base()]),
+                models(vec![base(), model("gpt-4o", Alias, "b.py")]),
+                Risk::Medium,
+            ),
+            (
+                "model removed",
+                models(vec![base(), other()]),
+                models(vec![base()]),
+                Risk::Low,
+            ),
+            (
+                "instructions",
+                file("agent-instructions", "1"),
+                file("agent-instructions", "2"),
+                Risk::Medium,
+            ),
+            (
+                "other file",
+                file("agent-config", "1"),
+                file("agent-config", "2"),
+                Risk::Low,
+            ),
+            ("setting", setting("0.1"), setting("0.9"), Risk::Low),
+        ];
+        for (name, old, new, want) in cases {
+            assert_eq!(worst(&old, &new), Some(want), "{name}");
+        }
+    }
 
     #[test]
     fn tool_param_and_guardrail_version_changes() {

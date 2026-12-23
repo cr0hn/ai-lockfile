@@ -214,17 +214,22 @@ guardrail moves to version 3, and `prioridad` becomes required. `verify` exits w
 
 ```console
 $ ai-lockfile verify
-~ component pypi anthropic-sdk-python
+5 changes: 0 high, 3 medium, 2 low
+[low] ~ component pypi anthropic-sdk-python
     resolved: -anthropic==0.42.0 +anthropic==0.43.0
-+ model anthropic claude-3-5-haiku-20241022  files=src/agents.py status=pinned version=20241022
-- model anthropic claude-3-5-haiku-latest  files=src/agents.py status=alias
-~ guardrail bedrock-guardrails gr-support
+[medium] + model anthropic claude-3-5-haiku-20241022  files=src/agents.py status=pinned version=20241022
+[low] - model anthropic claude-3-5-haiku-latest  files=src/agents.py status=alias
+[medium] ~ guardrail bedrock-guardrails gr-support
     version: "2" -> "3"
-~ tool src/agents.py crear_ticket
+[medium] ~ tool src/agents.py crear_ticket
     `prioridad` changed from optional to required
 
 ./ai.lock does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.
 ```
+
+Each change carries a risk tag, `[high]`, `[medium]` or `[low]`
+([how it is decided](docs/format.md#risk-levels)). The tag is informative: the exit
+code does not depend on it unless the policy sets `max-risk`.
 
 If the change is intended, run `ai-lockfile generate` and commit the new `ai.lock`
 with it. `ai-lockfile diff old.lock ai.lock` prints the difference between any two
@@ -322,6 +327,23 @@ Policies, with `--require` on `verify` and `audit` (exit 2 when they fail):
 | `pinned-mcp` | an MCP server is launched from a package without a fixed version |
 | `resolved-versions` | a framework or SDK has no exact version in any lockfile |
 | `guardrails` | no guardrail is detected |
+
+### Policy
+
+To keep the rules with the project, write a `[policy]` table by hand in `ai.lock`
+(`ai-lockfile generate --init-policy` adds a commented example):
+
+```toml
+[policy]
+require = ["pinned-mcp", "guardrails"]
+allowed-providers = ["openai", "anthropic"]
+denied-capabilities = ["exec", "eval"]
+max-risk = "medium"
+```
+
+`verify` and `audit` check it against the current project and exit with 2 on any
+violation. `generate` keeps it, and editing it is not reported as a change. All keys
+are in [docs/format.md](docs/format.md#policy).
 
 Pin the `ai-lockfile` version in the build and upgrade it on purpose. A release with
 new detection rules makes `verify` report "Detection rules changed" until you

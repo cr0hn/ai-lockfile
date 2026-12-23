@@ -4,12 +4,12 @@ use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::lock::{Lock, ModelStatus};
 
 /// A policy a build can require.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum Requirement {
@@ -122,28 +122,54 @@ pub fn audit(lock: &Lock) -> Audit {
 /// Checks the requirements; one message per failure.
 #[must_use]
 pub fn check(lock: &Lock, required: &[Requirement]) -> Vec<String> {
+    gaps(lock, required)
+        .into_iter()
+        .map(|g| g.message)
+        .collect()
+}
+
+/// A failed requirement and, when known, the file and the text to look for in it.
+pub(crate) struct Gap {
+    pub message: String,
+    pub at: Option<(String, String)>,
+}
+
+pub(crate) fn gaps(lock: &Lock, required: &[Requirement]) -> Vec<Gap> {
     let a = audit(lock);
     let mut out = Vec::new();
+    let plain = |message: String| Gap { message, at: None };
     for r in required {
         match r {
             Requirement::PinnedModels => {
-                for m in a.alias_models.iter().chain(&a.dynamic_models) {
-                    out.push(format!("model not pinned: {m}"));
+                for m in lock
+                    .models
+                    .iter()
+                    .filter(|m| m.status != ModelStatus::Pinned)
+                {
+                    out.push(Gap {
+                        message: format!("model not pinned: {} {}", m.provider, m.id),
+                        at: m.files.first().map(|f| {
+                            let needle = m.id.strip_prefix("env:").unwrap_or(&m.id);
+                            (f.clone(), needle.to_owned())
+                        }),
+                    });
                 }
             }
             Requirement::PinnedMcp => {
                 for m in &a.unpinned_mcp {
-                    out.push(format!("MCP server without pinned version: {m}"));
+                    out.push(plain(format!("MCP server without pinned version: {m}")));
                 }
             }
             Requirement::ResolvedVersions => {
                 for c in &a.unresolved_components {
-                    out.push(format!("component without a version in any lockfile: {c}"));
+                    out.push(plain(format!(
+                        "component without a version in any lockfile: {c}"
+                    )));
                 }
             }
             Requirement::Guardrails => {
                 if a.guardrails.is_empty() {
-                    out.push("no guardrail detected".to_owned());
+                    out.push(plain("no guardrail detected".to_owned()));
                 }
             }
         }

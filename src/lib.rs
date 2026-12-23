@@ -3,7 +3,7 @@
 //! prompts, skills) and records it in `ai.lock`, a lockfile that a build can verify.
 //!
 //! Pipeline: [`rules`] (embedded regex rules) -> [`scan`] (reads files, never runs them)
-//! -> [`lock`] (canonical TOML) -> [`diff`] / [`audit`] / [`cyclonedx`].
+//! -> [`lock`] (canonical TOML) -> [`diff`] / [`audit`] / [`policy`] / [`cyclonedx`].
 
 pub mod audit;
 mod config;
@@ -14,6 +14,7 @@ pub mod hash;
 pub mod lexer;
 pub mod lock;
 pub mod packages;
+pub mod policy;
 pub mod rules;
 pub mod scan;
 

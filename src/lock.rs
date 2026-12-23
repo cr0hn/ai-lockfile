@@ -275,7 +275,9 @@ impl Lock {
     pub fn from_slice(bytes: &[u8], origin: &str) -> Result<Self> {
         let text = std::str::from_utf8(bytes)
             .map_err(|e| Error::invalid(origin, format!("not UTF-8: {e}")))?;
-        let lock: Self = toml::from_str(text).map_err(|e| Error::Parse {
+        // The hand-written [policy] table is not part of the lock: see `crate::policy`.
+        let (text, _) = crate::policy::split(text, origin)?;
+        let lock: Self = toml::from_str(&text).map_err(|e| Error::Parse {
             origin: origin.to_owned(),
             message: e.to_string(),
         })?;

@@ -9,7 +9,7 @@ use ai_lockfile::audit::{self, Requirement};
 use ai_lockfile::diff::{self, Report};
 use ai_lockfile::lock::{DEFAULT_LOCK_PATH, write_atomic};
 use ai_lockfile::rules::Ecosystem;
-use ai_lockfile::{Lock, Result, RuleSet, cyclonedx, scan};
+use ai_lockfile::{Lock, Result, RuleSet, cyclonedx, policy, scan};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Lockfile for the AI and agent side of a project: frameworks, provider SDKs, models,
@@ -17,7 +17,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 /// Python and TypeScript code without running it.
 ///
 /// Exit codes: 0 = success / matches, 1 = the project differs from ai.lock (verify),
-/// 2 = error, invalid lock, or a --require policy failed.
+/// 2 = error, invalid lock, or a --require / [policy] rule failed.
 #[derive(Parser)]
 #[command(version, about, long_about)]
 struct Cli {
@@ -33,6 +33,9 @@ enum Command {
         target: Target,
         #[command(flatten)]
         tests: Tests,
+        /// Add a commented example `[policy]` table to ai.lock if it has none.
+        #[arg(long)]
+        init_policy: bool,
     },
     /// Scan the project and check it matches ai.lock. Never writes.
     Verify {
@@ -187,13 +190,27 @@ fn current(root: &Path, rules: &RuleSet, committed: &Lock) -> Result<Lock> {
     Ok(lock)
 }
 
-/// Prints failed policies and returns whether any failed.
-fn failed(lock: &Lock, require: &Require) -> bool {
-    let gaps = audit::check(lock, &require.requirements());
+/// Prints failed rules (`--require` and `[policy]`) and returns whether any failed.
+fn failed(
+    lock_path: &Path,
+    root: &Path,
+    now: &Lock,
+    require: &Require,
+    changes: Option<&Report>,
+) -> Result<bool> {
+    let loaded = policy::load(lock_path)?;
+    let gaps = policy::evaluate(
+        loaded.as_ref().map(|(p, b)| (p, b)),
+        &require.requirements(),
+        now,
+        changes,
+        root,
+        &lock_path.display().to_string(),
+    );
     for g in &gaps {
         eprintln!("policy failed: {g}");
     }
-    !gaps.is_empty()
+    Ok(!gaps.is_empty())
 }
 
 fn report(r: &Report, format: OutputFormat) {
@@ -206,8 +223,15 @@ fn report(r: &Report, format: OutputFormat) {
 fn run(command: Command) -> Result<ExitCode> {
     let rules = RuleSet::embedded()?;
     match command {
-        Command::Generate { target, tests } => {
+        Command::Generate {
+            target,
+            tests,
+            init_policy,
+        } => {
             let path = target.lock_path();
+            // Read first: an invalid policy stops here, before anything is overwritten.
+            let kept = policy::load(&path)?.map(|(_, block)| block);
+            let block = kept.or_else(|| init_policy.then(policy::Block::example));
             // Sticky: without a flag, keep what the existing lock recorded.
             let include_tests = if tests.include_tests || tests.exclude_tests {
                 tests.include_tests
@@ -222,7 +246,8 @@ fn run(command: Command) -> Result<ExitCode> {
                     ..Lock::default()
                 },
             )?;
-            let state = if lock.write(&path)? {
+            let bytes = policy::compose(lock.to_canonical_bytes(), block.as_ref());
+            let state = if write_atomic(&path, &bytes)? {
                 "wrote"
             } else {
                 "unchanged"
@@ -246,24 +271,27 @@ fn run(command: Command) -> Result<ExitCode> {
             let path = target.lock_path();
             let committed = Lock::read(&path)?;
             let now = current(&target.root, &rules, &committed)?;
-            if failed(&now, &require) {
-                return Ok(ExitCode::from(2));
-            }
+            // Fail on an invalid policy before printing anything.
+            policy::load(&path)?;
             let r = diff::compare(&committed, &now);
             report(&r, format.format);
             let text = format.format == OutputFormat::Text;
-            if r.changes.is_empty() && !r.rules_changed {
+            let matches = r.changes.is_empty() && !r.rules_changed;
+            if matches {
                 if text {
                     out(&format!("{} matches the project\n", path.display()));
                 }
+            } else if text {
+                out(&format!(
+                    "\n{} does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.\n",
+                    path.display()
+                ));
+            }
+            if failed(&path, &target.root, &now, &require, Some(&r))? {
+                Ok(ExitCode::from(2))
+            } else if matches {
                 Ok(ExitCode::SUCCESS)
             } else {
-                if text {
-                    out(&format!(
-                        "\n{} does not match the project. Review the changes, run `ai-lockfile generate` and commit ai.lock.\n",
-                        path.display()
-                    ));
-                }
                 Ok(ExitCode::from(1))
             }
         }
@@ -289,13 +317,19 @@ fn run(command: Command) -> Result<ExitCode> {
             require,
             format,
         } => {
-            let lock = Lock::read(&target.lock_path())?;
+            let path = target.lock_path();
+            let lock = Lock::read(&path)?;
+            // A [policy] is about the project as it is now; without one, only the lock is read.
+            let now = match policy::load(&path)? {
+                Some(_) => current(&target.root, &rules, &lock)?,
+                None => lock.clone(),
+            };
             let a = audit::audit(&lock);
             match format.format {
                 OutputFormat::Text => out(&audit::render(&a)),
                 OutputFormat::Json => out(&json(&a)),
             }
-            Ok(if failed(&lock, &require) {
+            Ok(if failed(&path, &target.root, &now, &require, None)? {
                 ExitCode::from(2)
             } else {
                 ExitCode::SUCCESS
