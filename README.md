@@ -304,14 +304,14 @@ steps:
 | `summary` | `false` | `true` appends the markdown report to the job summary (`verify`, `diff`) |
 
 The step fails with the exit code of the command. `@v0` follows the latest 0.x
-release; use `@v0.1.1` to stay on one version.
+release; use `@v0.1.2` to stay on one version.
 
 With [pre-commit](https://pre-commit.com/):
 
 ```yaml
 repos:
   - repo: https://github.com/cr0hn/ai-lockfile
-    rev: v0.1.1
+    rev: v0.1.2
     hooks:
       - id: ai-lockfile-verify
         # args: [--require, resolved-versions]
@@ -320,7 +320,7 @@ repos:
 In any other CI, run it from PyPI or npm with the version pinned:
 
 ```yaml
-- run: uvx ai-lockfile@0.1.1 verify --require resolved-versions
+- run: uvx ai-lockfile@0.1.2 verify --require resolved-versions
 ```
 
 Policies, with `--require` on `verify` and `audit` (exit 2 when they fail):

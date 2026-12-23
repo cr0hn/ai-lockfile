@@ -1,6 +1,6 @@
 [package]
 name = "ai-lockfile"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.88"
 description = "ai.lock: a lockfile for the AI side of Python and TypeScript projects (frameworks, SDKs, models, guardrails, tools, MCP, prompts), checked in the build"

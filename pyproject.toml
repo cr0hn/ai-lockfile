@@ -8,7 +8,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "ai-lockfile-hook"
 version = "0"
-dependencies = ["ai-lockfile==0.1.1"]
+dependencies = ["ai-lockfile==0.1.2"]
 
 [tool.setuptools]
 py-modules = []

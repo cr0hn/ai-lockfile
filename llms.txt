@@ -12,7 +12,7 @@
 - `ai-lockfile rules`: frameworks, SDKs, model families and guardrails this build detects.
 - All commands except `rules` take `--root DIR` (default `.`) and `-l FILE` (default `ai.lock` in the root).
 - Install: `uvx ai-lockfile` or `pipx install ai-lockfile` (PyPI, prebuilt binaries for macOS, Linux and Windows), or with Rust: `cargo install --locked --git https://github.com/cr0hn/ai-lockfile ai-lockfile`. Also on npm: `npx ai-lockfile`.
-- In a build: GitHub Action `uses: cr0hn/ai-lockfile@v0` (inputs `command`, `args`, `version`, `root`, `lockfile`, `sarif`, `summary`), or the pre-commit hook `ai-lockfile-verify` from `https://github.com/cr0hn/ai-lockfile` (`rev: v0.1.1`).
+- In a build: GitHub Action `uses: cr0hn/ai-lockfile@v0` (inputs `command`, `args`, `version`, `root`, `lockfile`, `sarif`, `summary`), or the pre-commit hook `ai-lockfile-verify` from `https://github.com/cr0hn/ai-lockfile` (`rev: v0.1.2`).
 - Policies: `pinned-models`, `pinned-mcp`, `resolved-versions`, `guardrails`.
 - Known vulnerabilities: `--online` or `[policy] osv = "warn"|"fail"` queries api.osv.dev, sending only ecosystem, name and version of public-registry packages (then advisory ids). Network errors exit 2. No network otherwise.
 
