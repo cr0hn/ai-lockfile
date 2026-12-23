@@ -1,6 +1,7 @@
 //! End-to-end: the OSV check against a local mock server.
 
 use std::fs;
+use std::sync::{Arc, Mutex};
 
 use assert_cmd::Command;
 use mockito::{Matcher, Server, ServerGuard};
@@ -174,4 +175,58 @@ fn https_proxy_is_respected() {
         .assert()
         .code(2)
         .stderr(contains("OSV check failed"));
+}
+
+/// Writes `files` to a new project, audits it online and returns every request body.
+fn requests(files: &serde_json::Value) -> (String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    for (path, text) in files.as_object().unwrap() {
+        let path = dir.path().join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text.as_str().unwrap()).unwrap();
+    }
+    let log = Arc::new(Mutex::new(String::new()));
+    let seen = Arc::clone(&log);
+    let mut server = Server::new();
+    let _m = server
+        .mock("POST", "/v1/querybatch")
+        .with_body_from_request(move |request| {
+            let body = String::from_utf8(request.body().unwrap().clone()).unwrap();
+            let count = serde_json::from_str::<serde_json::Value>(&body).unwrap()["queries"]
+                .as_array()
+                .unwrap()
+                .len();
+            seen.lock().unwrap().push_str(&body);
+            json!({ "results": vec![json!({}); count] })
+                .to_string()
+                .into()
+        })
+        .create();
+    run(&dir, &server.url(), &["generate"]).success();
+    let out = run(&dir, &server.url(), &["audit", "--online"]).success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let sent = log.lock().unwrap().clone();
+    (sent, stdout)
+}
+
+#[test]
+fn private_names_are_never_sent() {
+    // Control: without an override the same server is sent.
+    let clean = json!({".mcp.json":
+        r#"{"mcpServers": {"s": {"command": "npx", "args": ["private-srv@1.0.0"]}}}"#});
+    assert!(requests(&clean).0.contains("private-srv"));
+
+    let cases: Vec<serde_json::Value> =
+        serde_json::from_str(include_str!("fixtures/osv/registry-overrides.json")).unwrap();
+    let mut leaks = Vec::new();
+    for case in &cases {
+        let (sent, stdout) = requests(&case["files"]);
+        let name = case["case"].as_str().unwrap();
+        if sent.is_empty() {
+            assert!(stdout.contains("Not checked"), "{name}: {stdout}");
+        } else {
+            leaks.push(format!("{name}: {sent}"));
+        }
+    }
+    assert!(leaks.is_empty(), "sent: {leaks:#?}");
 }

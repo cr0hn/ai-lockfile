@@ -25,21 +25,41 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 const BATCH: usize = 1000;
 
 const PUBLIC_NPM: &[&str] = &["https://registry.npmjs.org", "https://registry.yarnpkg.com"];
-const INDEX_FLAGS: &[&str] = &[
-    "--registry",
-    "--index",
-    "--index-url",
-    "--extra-index-url",
-    "--default-index",
-];
-const INDEX_ENV: &[&str] = &[
-    "NPM_CONFIG_REGISTRY",
+/// Env names that point uv or pip somewhere else.
+const PYPI_ENV: &[&str] = &[
+    "PIP_CONFIG_FILE",
     "PIP_EXTRA_INDEX_URL",
+    "PIP_FIND_LINKS",
     "PIP_INDEX_URL",
+    "PIP_NO_INDEX",
+    "UV_CONFIG_FILE",
     "UV_DEFAULT_INDEX",
     "UV_EXTRA_INDEX_URL",
+    "UV_FIND_LINKS",
     "UV_INDEX",
     "UV_INDEX_URL",
+    "UV_NO_INDEX",
+];
+const PYPI_FLAGS: &[&str] = &[
+    "--config-file",
+    "--default-index",
+    "--directory",
+    "--extra-index-url",
+    "--find-links",
+    "--index",
+    "--index-url",
+    "--no-index",
+    "--pip-args",
+    "--project",
+];
+/// uv settings that change where packages come from.
+const UV_KEYS: &[&str] = &[
+    "default-index",
+    "extra-index-url",
+    "find-links",
+    "index",
+    "index-url",
+    "no-index",
 ];
 
 /// The `[policy] osv` key.
@@ -93,7 +113,7 @@ pub struct Outcome {
     pub checked: usize,
     /// What was found.
     pub vulnerabilities: Vec<Vulnerability>,
-    /// Components and MCP packages that were not sent: no exact version from a public registry.
+    /// Components and MCP packages that were not sent, with the reason when known.
     pub not_checked: Vec<String>,
 }
 
@@ -431,73 +451,186 @@ fn public_packages(file_name: &str, text: &str) -> BTreeSet<(String, String)> {
     out
 }
 
-/// Whether the project points a package manager somewhere else than the public registry.
-fn private_index(root: &Path, m: &Mcp, ecosystem: Ecosystem, name: &str) -> bool {
+/// Whether a command line flag points the launcher somewhere else.
+fn override_flag(ecosystem: Ecosystem, word: &str) -> bool {
+    let word = word.trim_matches(['"', '\'']);
+    let flag = word.split('=').next().unwrap_or(word).to_ascii_lowercase();
+    if !flag.starts_with('-') {
+        return false;
+    }
+    if ecosystem == Ecosystem::Npm {
+        flag.contains("registry")
+            || ["--config", "--globalconfig", "--userconfig"].contains(&flag.as_str())
+    } else {
+        // `-iURL` and `-fURL` may come attached.
+        PYPI_FLAGS.contains(&flag.as_str()) || word.starts_with("-i") || word.starts_with("-f")
+    }
+}
+
+/// Looks for override env names (and `cwd`, `envFile`, which move or hide the settings) anywhere
+/// in the file that declares the server. The lock drops names such as `npm_config_@a:registry`,
+/// and this works for every config format without reading any value.
+fn override_name(ecosystem: Ecosystem, text: &str) -> bool {
+    text.split(|c: char| c.is_whitespace() || "\"'`=,;{}[]()".contains(c))
+        .map(|t| t.trim_matches(':').to_ascii_uppercase())
+        .any(|t| {
+            t == "CWD"
+                || t == "ENVFILE"
+                || if ecosystem == Ecosystem::Npm {
+                    ["NPM_CONFIG_", "YARN_", "BUN_CONFIG_"]
+                        .iter()
+                        .any(|p| t.starts_with(p))
+                        && ["REGISTRY", "SCOPES", "USERCONFIG", "GLOBALCONFIG"]
+                            .iter()
+                            .any(|k| t.contains(k))
+                } else {
+                    PYPI_ENV.contains(&t.as_str())
+                }
+        })
+}
+
+fn public_npm_url(url: &str) -> bool {
+    PUBLIC_NPM.contains(&url.trim().trim_matches(['"', '\'']).trim_end_matches('/'))
+}
+
+/// Whether a project config file sends the ecosystem's packages somewhere else.
+/// A file that cannot be parsed counts as doing so.
+fn override_config(file: &str, text: &str) -> bool {
+    let mut lines = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with(['#', ';']));
+    match file {
+        ".npmrc" | ".yarnrc" => lines.any(|l| {
+            let Some((key, url)) = l.split_once(|c: char| c == '=' || c.is_whitespace()) else {
+                return false;
+            };
+            let key = key.trim_matches(['"', '\'']);
+            (key == "registry" || key.ends_with(":registry"))
+                && !public_npm_url(url.trim_start_matches([' ', '=']))
+        }),
+        ".yarnrc.yml" | "pnpm-workspace.yaml" => lines.any(|l| {
+            l.contains("npmScopes")
+                || l.contains("registries")
+                || l.split_once("npmRegistryServer:")
+                    .or_else(|| l.strip_prefix("registry:").map(|v| ("", v)))
+                    .is_some_and(|(_, url)| !public_npm_url(url))
+        }),
+        "pip.conf" | "pip.ini" => lines.any(|l| {
+            ["index-url", "extra-index-url", "find-links", "no-index"]
+                .iter()
+                .any(|k| l.trim_start_matches('-').starts_with(k))
+        }),
+        _ => {
+            let Ok(doc) = toml::from_str::<toml::Value>(text) else {
+                return true;
+            };
+            let get = |table: &'static str| doc.get(table);
+            let uv_override = |uv: &toml::Value| {
+                UV_KEYS
+                    .iter()
+                    .any(|k| uv.get(k).is_some() || uv.get("pip").and_then(|p| p.get(k)).is_some())
+            };
+            match file {
+                "uv.toml" => uv_override(&doc),
+                "pyproject.toml" => get("tool").is_some_and(|tool| {
+                    tool.get("uv").is_some_and(uv_override)
+                        || ["poetry", "pdm"]
+                            .iter()
+                            .any(|t| tool.get(t).and_then(|t| t.get("source")).is_some())
+                }),
+                // bunfig.toml
+                _ => get("install").is_some_and(|install| {
+                    install.get("scopes").is_some()
+                        || install.get("registry").is_some_and(|r| {
+                            !r.as_str()
+                                .or_else(|| r.get("url").and_then(toml::Value::as_str))
+                                .is_some_and(public_npm_url)
+                        })
+                }),
+            }
+        }
+    }
+}
+
+/// Why the registry a server's package comes from is in doubt, if it is.
+fn registry_override(root: &Path, m: &Mcp, ecosystem: Ecosystem) -> Option<String> {
     let command = m.command.as_deref().unwrap_or_default();
     if command
         .split_whitespace()
-        .any(|w| INDEX_FLAGS.contains(&w.split('=').next().unwrap_or(w)))
-        || m.env
-            .iter()
-            .any(|e| INDEX_ENV.contains(&e.to_ascii_uppercase().as_str()))
+        .any(|w| override_flag(ecosystem, w))
     {
-        return true;
+        return Some("registry option in its arguments".to_owned());
     }
-    let dir = Path::new(&m.file).parent().unwrap_or(Path::new(""));
-    let read = |f: &Path| std::fs::read_to_string(root.join(f)).unwrap_or_default();
-    [Path::new(""), dir].iter().any(|d| {
-        if ecosystem == Ecosystem::Npm {
-            read(&d.join(".npmrc")).lines().any(|l| {
-                let Some((key, url)) = l.split_once('=') else {
-                    return false;
-                };
-                let (key, url) = (
-                    key.trim(),
-                    url.trim().trim_matches('"').trim_end_matches('/'),
-                );
-                let applies = key == "registry"
-                    || key
-                        .strip_suffix(":registry")
-                        .is_some_and(|scope| name.starts_with(&format!("{scope}/")));
-                applies && !PUBLIC_NPM.contains(&url)
-            })
-        } else {
-            ["pyproject.toml", "uv.toml"].iter().any(|f| {
-                let text = read(&d.join(f));
-                [
-                    "index-url",
-                    "[[tool.uv.index]]",
-                    "[[index]]",
-                    "[[tool.poetry.source]]",
-                ]
-                .iter()
-                .any(|k| text.contains(k))
-            })
+    let Ok(declared) = std::fs::read_to_string(root.join(&m.file)) else {
+        return Some(format!("cannot read {}", m.file));
+    };
+    if override_name(ecosystem, &declared) || m.env.iter().any(|e| override_name(ecosystem, e)) {
+        return Some(format!("registry or directory setting in {}", m.file));
+    }
+    let files: &[&str] = if ecosystem == Ecosystem::Npm {
+        &[
+            ".npmrc",
+            ".yarnrc",
+            ".yarnrc.yml",
+            "pnpm-workspace.yaml",
+            "bunfig.toml",
+            ".bunfig.toml",
+        ]
+    } else {
+        &["uv.toml", "pyproject.toml", "pip.conf", "pip.ini"]
+    };
+    // The directory of the declaring file and every one above it, up to the project root.
+    for dir in Path::new(&m.file).ancestors().skip(1) {
+        for file in files {
+            let path = dir.join(file);
+            match std::fs::read_to_string(root.join(&path)) {
+                Ok(text) if override_config(file, &text) => {
+                    return Some(format!("registry set in {}", path.display()));
+                }
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Some(format!("cannot read {}", path.display()));
+                }
+                _ => {}
+            }
         }
-    })
+    }
+    None
 }
 
-/// The registry package an MCP server is launched from, if it can be told.
-fn mcp_target(root: &Path, m: &Mcp) -> Option<Target> {
-    let program = m.command.as_deref()?.split_whitespace().next()?;
-    let program = program.rsplit(['/', '\\']).next()?;
+/// The registry package an MCP server is launched from, or why it is not sent.
+fn mcp_target(root: &Path, m: &Mcp) -> std::result::Result<Target, String> {
+    let unknown = || "no exact version from a public registry".to_owned();
+    let program = m
+        .command
+        .as_deref()
+        .and_then(|c| c.split_whitespace().next())
+        .and_then(|p| p.rsplit(['/', '\\']).next())
+        .ok_or_else(unknown)?;
     let ecosystem = match program.trim_end_matches(".cmd").trim_end_matches(".exe") {
         "npx" | "bunx" | "pnpm" | "pnpx" | "yarn" | "bun" => Ecosystem::Npm,
         "uvx" | "uv" | "pipx" => Ecosystem::Pypi,
-        _ => return None,
+        _ => return Err(unknown()),
     };
-    let name = m.package.as_deref()?.split('[').next()?;
-    let version = m.version.as_deref()?;
-    (valid_name(ecosystem, name)
-        && is_pinned_version(version)
-        && !version.starts_with("sha256:")
-        && !private_index(root, m, ecosystem, name))
-    .then(|| Target {
-        ecosystem,
-        name: name.to_owned(),
-        version: version.to_owned(),
-        file: m.file.clone(),
-    })
+    if let Some(reason) = registry_override(root, m, ecosystem) {
+        return Err(reason);
+    }
+    let name = m.package.as_deref().and_then(|p| p.split('[').next());
+    match (name, m.version.as_deref()) {
+        (Some(name), Some(version))
+            if valid_name(ecosystem, name)
+                && is_pinned_version(version)
+                && !version.starts_with("sha256:") =>
+        {
+            Ok(Target {
+                ecosystem,
+                name: name.to_owned(),
+                version: version.to_owned(),
+                file: m.file.clone(),
+            })
+        }
+        _ => Err(unknown()),
+    }
 }
 
 /// What may be sent, sorted, and what is left out (for the user, never sent).
@@ -544,14 +677,30 @@ pub fn targets(lock: &Lock, root: &Path) -> (Vec<Target>, Vec<String>) {
             }
         }
     }
-    for m in lock.mcp.iter().filter(|m| m.package.is_some()) {
+    // A name held back for one server is not sent for another one either.
+    let mut held = BTreeSet::new();
+    let mut servers = Vec::new();
+    // Redaction can swallow the package (`-iURL pkg`): the server is still reported.
+    let listed = |m: &&Mcp| {
+        m.package.is_some() || m.command.as_ref().is_some_and(|c| c.contains("<redacted>"))
+    };
+    for m in lock.mcp.iter().filter(listed) {
         match mcp_target(root, m) {
-            Some(t) => {
-                out.insert(t);
+            Ok(t) => servers.push((t, m)),
+            Err(reason) => {
+                held.extend(m.package.as_deref().and_then(|p| p.split('[').next()));
+                skipped.insert(format!("MCP server {} ({reason})", m.name));
             }
-            None => {
-                skipped.insert(format!("MCP server {}", m.name));
-            }
+        }
+    }
+    for (t, m) in servers {
+        if held.contains(t.name.as_str()) {
+            skipped.insert(format!(
+                "MCP server {} (held back for another server)",
+                m.name
+            ));
+        } else {
+            out.insert(t);
         }
     }
     (out.into_iter().collect(), skipped.into_iter().collect())
@@ -572,7 +721,7 @@ pub fn render(o: &Outcome) -> String {
     if !o.not_checked.is_empty() {
         let _ = writeln!(
             s,
-            "Not checked (no exact version from a public registry): {}",
+            "Not checked (nothing sent about these): {}",
             o.not_checked.join(", ")
         );
     }
@@ -716,11 +865,7 @@ mod tests {
     #[test]
     fn mcp_servers_are_sent_only_when_pinned_and_public() {
         let dir = tempfile::tempdir().unwrap();
-        write(
-            dir.path(),
-            ".npmrc",
-            "@corp:registry=https://npm.corp.example/\n",
-        );
+        write(dir.path(), ".mcp.json", "{}");
         let lock = Lock {
             mcp: vec![
                 server(
@@ -744,18 +889,66 @@ mod tests {
             ],
             ..Lock::default()
         };
-        let (sent, skipped) = targets(&lock, dir.path());
+        let (sent, _) = targets(&lock, dir.path());
         assert_eq!(
             names(&sent),
             [
                 "mcp-server-git@2025.1.14",
+                "@corp/server@1.0.0",
                 "@modelcontextprotocol/server-github@2025.4.8"
             ]
         );
-        assert!(
-            skipped.contains(&"MCP server scoped".to_owned()),
-            "{skipped:?}"
+        // One private scope in the project is enough to hold back every npm server.
+        write(
+            dir.path(),
+            ".npmrc",
+            "@corp:registry=https://npm.corp.example/\n",
         );
+        let (sent, skipped) = targets(&lock, dir.path());
+        assert_eq!(names(&sent), ["mcp-server-git@2025.1.14"]);
+        for reason in [
+            "MCP server scoped (registry set in .npmrc)",
+            "MCP server flag (registry option in its arguments)",
+        ] {
+            assert!(skipped.contains(&reason.to_owned()), "{skipped:?}");
+        }
+    }
+
+    #[test]
+    fn registry_settings_are_recognized() {
+        let npm = Ecosystem::Npm;
+        let py = Ecosystem::Pypi;
+        for name in [
+            "npm_config_registry",
+            "NPM_CONFIG_@acme-co:registry",
+            "npm_config_userconfig",
+        ] {
+            assert!(
+                override_name(npm, &format!("{{\"{name}\": \"x\"}}")),
+                "{name}"
+            );
+        }
+        for name in PYPI_ENV {
+            assert!(override_name(py, &format!("{name}: x")), "{name}");
+        }
+        assert!(!override_name(npm, "UV_INDEX_URL GITHUB_TOKEN"));
+        assert!(!override_name(py, "npm_config_registry UV_CACHE_DIR"));
+        for flag in ["-i", "-ihttps://x", "-f", "--find-links=x", "--no-index"] {
+            assert!(override_flag(py, flag), "{flag}");
+        }
+        assert!(override_flag(npm, "--@a:registry=https://x"));
+        assert!(!override_flag(npm, "-y"));
+        let public = "registry=https://registry.npmjs.org/\n//registry.npmjs.org/:_authToken=x\n";
+        assert!(!override_config(".npmrc", public));
+        assert!(!override_config(
+            "bunfig.toml",
+            "[install]\nregistry = \"https://registry.npmjs.org\"\n"
+        ));
+        assert!(!override_config(
+            "pyproject.toml",
+            "[project]\nname = \"index-url\"\n"
+        ));
+        assert!(override_config("uv.toml", "not toml ["));
     }
 
     #[test]
@@ -811,6 +1004,7 @@ mod tests {
     #[test]
     fn no_client_is_built_unless_asked() {
         let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), ".mcp.json", "{}");
         let lock = Lock {
             mcp: vec![server("b", "uvx mcp-server-git==2025.1.14", &[])],
             ..Lock::default()

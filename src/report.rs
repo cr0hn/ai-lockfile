@@ -167,7 +167,7 @@ pub fn markdown(input: &Input) -> String {
         if !o.not_checked.is_empty() {
             let _ = writeln!(
                 s,
-                "\nNot checked (no exact version from a public registry): {}",
+                "\nNot checked (nothing sent about these): {}",
                 code(&o.not_checked.join(", "))
             );
         }
